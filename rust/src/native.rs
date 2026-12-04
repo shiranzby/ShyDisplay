@@ -1,25 +1,54 @@
 //! Windows resources stay on their owning worker thread. No raw handle enters a journal.
-use crate::config::{display_is_selected, display_wmi_instance};
+use crate::config::{
+    display_is_selected, display_setting_for, display_wmi_instance, valid_display_id, Config,
+};
 use crate::engine::{
-    confirm_change_after_snapshot, confirm_change_after_snapshot_with_ack, Backend, Change,
-    ChangeResult, Device, Inventory, Kind, ScanRequest, WriteAcknowledgements,
+    confirm_change_after_snapshot, confirm_change_after_snapshot_with_ack,
+    confirm_sdr_change_after_snapshot, Backend, BrightnessAccess, Change, ChangeResult, Device,
+    Inventory, Kind, ScanRequest, SdrChange, SdrChangeResult, WriteAcknowledgements,
+};
+use crate::physical::{
+    DdcOffMode, PhysicalOperationResult, PhysicalPath, PhysicalPower, PhysicalRequestResult,
+};
+use crate::sdr_white;
+use crate::studio_display_windows;
+use crate::vcp::{
+    is_custom_vcp_code, parse_capabilities, read_advertised_values, AdvertisedVcp, VcpBackend,
+    VcpReadback, VcpReading, VcpReport,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
     mem::size_of,
+    ptr::{from_mut, from_ref},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::{
     core::{w, BSTR, PCWSTR, VARIANT},
     Win32::{
         Devices::Display as display,
-        Foundation::{BOOL, HANDLE, HINSTANCE, LPARAM, LUID, RECT},
+        Foundation::{
+            BOOL, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, HINSTANCE, LPARAM, LUID,
+            RECT,
+        },
         Graphics::Gdi::{self as gdi, HDC, HMONITOR, MONITORINFOEXW},
-        System::{Com as com, Wmi as wmi},
+        System::{Com as com, SystemInformation as system_info, Wmi as wmi},
         UI::WindowsAndMessaging as wm,
     },
 };
+
+pub fn os_build_number() -> u32 {
+    let mut version = system_info::OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<system_info::OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    if unsafe { system_info::GetVersionExW(&mut version) }.is_ok() {
+        version.dwBuildNumber
+    } else {
+        0
+    }
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -34,6 +63,7 @@ fn os_error(context: &str) -> String {
 // Physical monitor handles have no COM/thread affinity. Integer ownership lets
 // discovery return them from its joined worker; every acquired handle still has
 // exactly one RAII owner, including unsuccessful/ambiguous discovery results.
+#[derive(Debug)]
 struct Physical(usize);
 impl Physical {
     fn handle(&self) -> HANDLE {
@@ -47,7 +77,10 @@ impl Drop for Physical {
         }
     }
 }
-struct Apartment;
+struct Apartment {
+    // COM apartment initialization is thread-affine; prevent moving across threads.
+    _not_send: PhantomData<*mut ()>,
+}
 impl Apartment {
     fn enter() -> Result<Self, String> {
         unsafe {
@@ -55,7 +88,9 @@ impl Apartment {
                 .ok()
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self)
+        Ok(Self {
+            _not_send: PhantomData,
+        })
     }
 }
 impl Drop for Apartment {
@@ -232,7 +267,9 @@ impl Wmi {
                 let prepared = (|| -> Result<(), String> {
                     // Resolve paths/signature once while external discovery runs.
                     // Each write still receives a fresh parameter instance.
-                    for object in self.query("SELECT * FROM WmiMonitorBrightnessMethods")? {
+                    for object in
+                        self.query("SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE")?
+                    {
                         let instance = Self::text(&object, "InstanceName")?;
                         if let Some(paths) = self.paths.get_mut(&normalized(&instance)) {
                             if !paths.methods.is_empty() {
@@ -310,7 +347,8 @@ impl Wmi {
             Self::brightness(&object)
         })();
         if result.is_err() {
-            self.invalidate();
+            // Isolate per-panel failures so sibling WMI panels in the same batch remain usable.
+            self.paths.remove(&normalized(instance));
         }
         result
     }
@@ -375,7 +413,7 @@ impl Wmi {
             validate_wmi_method_return(status)
         })();
         if result.is_err() {
-            self.invalidate();
+            self.paths.remove(&normalized(instance));
         }
         result
     }
@@ -403,7 +441,7 @@ fn validate_wmi_method_return(
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Target {
     id: String,
     source: String,
@@ -412,6 +450,17 @@ struct Target {
     target: u32,
     internal: bool,
 }
+
+impl Target {
+    fn same_path(&self, current: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&current.id)
+            && self.source.eq_ignore_ascii_case(&current.source)
+            && self.adapter == current.adapter
+            && self.target == current.target
+            && self.internal == current.internal
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DisplayInfo {
     pub id: String,
@@ -587,6 +636,253 @@ fn hdr_value(target: &Target) -> Result<Option<u32>, String> {
         Ok(Some(u32::from(bits & 2 != 0)))
     }
 }
+
+const GET_ADVANCED_COLOR_INFO_2: display::DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    display::DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const ADVANCED_COLOR_ACTIVE: u32 = 1 << 1;
+const ADVANCED_COLOR_MODE_SDR: u32 = 0;
+const ADVANCED_COLOR_MODE_WCG: u32 = 1;
+const ADVANCED_COLOR_MODE_HDR: u32 = 2;
+const SDR_HDR_INACTIVE: &str = "显示器当前未启用 HDR";
+
+#[repr(C)]
+struct AdvancedColorInfo2 {
+    header: display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+
+// Twinkle Tray v1.17.2's windows-hdr module uses this private device packet.
+// Windows can reject the setter even when the public getter succeeds.
+const SET_SDR_WHITE_LEVEL: display::DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    display::DISPLAYCONFIG_DEVICE_INFO_TYPE(0xFFFF_FFEE_u32 as i32);
+
+#[repr(C)]
+struct SetSdrWhiteLevel {
+    header: display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    raw: u32,
+    final_value: u8,
+    padding: [u8; 3],
+}
+
+// The Windows packets contain no pointers and have the same ABI on x86,
+// x64 and ARM64. Check actual layout before using their header as an FFI pointer.
+const _: () = {
+    use std::mem::{align_of, offset_of};
+    assert!(size_of::<display::DISPLAYCONFIG_DEVICE_INFO_HEADER>() == 20);
+    assert!(size_of::<display::DISPLAYCONFIG_SDR_WHITE_LEVEL>() == 24);
+    assert!(offset_of!(display::DISPLAYCONFIG_SDR_WHITE_LEVEL, SDRWhiteLevel) == 20);
+    assert!(size_of::<AdvancedColorInfo2>() == 36);
+    assert!(offset_of!(AdvancedColorInfo2, header) == 0);
+    assert!(offset_of!(AdvancedColorInfo2, active_color_mode) == 32);
+    assert!(size_of::<SetSdrWhiteLevel>() == 28);
+    assert!(align_of::<SetSdrWhiteLevel>() == 4);
+    assert!(offset_of!(SetSdrWhiteLevel, header) == 0);
+    assert!(offset_of!(SetSdrWhiteLevel, raw) == 20);
+    assert!(offset_of!(SetSdrWhiteLevel, final_value) == 24);
+};
+
+fn sdr_windows_error(operation: &str, code: i32) -> String {
+    let error = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code as u32));
+    format!("SDR 白级{operation}失败（Windows {code}）：{error}")
+}
+
+fn sdr_hdr_enabled(target: &Target) -> Result<bool, String> {
+    let mut info = AdvancedColorInfo2 {
+        header: header(
+            GET_ADVANCED_COLOR_INFO_2,
+            size_of::<AdvancedColorInfo2>(),
+            target.adapter,
+            target.target,
+        ),
+        flags: 0,
+        color_encoding: 0,
+        bits_per_color_channel: 0,
+        active_color_mode: 0,
+    };
+    let code = unsafe { display::DisplayConfigGetDeviceInfo(from_mut(&mut info).cast()) };
+    if code == 0 {
+        return match info.active_color_mode {
+            ADVANCED_COLOR_MODE_SDR | ADVANCED_COLOR_MODE_WCG => Ok(false),
+            ADVANCED_COLOR_MODE_HDR if info.flags & ADVANCED_COLOR_ACTIVE != 0 => Ok(true),
+            _ => Err("无法确认显示器当前的 HDR 状态".into()),
+        };
+    }
+    // GET_ADVANCED_COLOR_INFO_2 (15) was added in Windows 11 24H2 (build 26100).
+    // Earlier Windows 10 and Windows 11 21H2–23H2 builds fall back to legacy
+    // GET_ADVANCED_COLOR_INFO (9), which already rejects wideColorEnforced (ACM).
+    if code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32 {
+        let mut version = system_info::OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<system_info::OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe { system_info::GetVersionExW(&mut version) }
+            .map_err(|error| format!("读取 Windows 版本失败：{error}"))?;
+        if version.dwMajorVersion == 10 && version.dwBuildNumber < 26100 {
+            return hdr_value(target).map(|value| value == Some(1));
+        }
+    }
+    Err(sdr_windows_error("读取 HDR 状态", code))
+}
+
+/// A DisplayConfig target whose full identity and active path are checked again
+/// before and after the public getter, and before the private setter.
+#[derive(Debug)]
+pub struct BoundSdr {
+    target: Target,
+}
+
+fn read_bound_sdr(
+    verify: impl Fn() -> Result<(), String>,
+    get: impl FnOnce() -> Result<u32, String>,
+) -> Result<u32, String> {
+    verify()?;
+    let raw = get()?;
+    verify()?;
+    Ok(raw)
+}
+
+fn dispatch_sdr_write(
+    verify: impl FnOnce() -> Result<(), String>,
+    current: &dyn Fn() -> bool,
+    set: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    verify()?;
+    sdr_white::ensure_current(current)?;
+    set()
+}
+
+impl BoundSdr {
+    fn find(display_id: &str) -> Result<Option<Self>, String> {
+        let topology = targets()?;
+        validate_target_identities(&topology)?;
+        Ok(topology
+            .into_iter()
+            .find(|target| target.id.eq_ignore_ascii_case(display_id))
+            .map(|target| Self { target }))
+    }
+
+    pub(crate) fn bind(display_id: &str) -> Result<Self, String> {
+        Self::find(display_id)?.ok_or_else(|| "SDR 白级设备已断开或无法唯一绑定".into())
+    }
+
+    fn verify_target(&self) -> Result<(), String> {
+        let topology = targets()?;
+        validate_target_identities(&topology)?;
+        if topology
+            .iter()
+            .any(|current| self.target.same_path(current))
+        {
+            Ok(())
+        } else {
+            Err("SDR 白级显示器的连接已变化，请重新选择".into())
+        }
+    }
+
+    fn read_raw(&self) -> Result<u32, String> {
+        let mut info = display::DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: header(
+                display::DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size_of::<display::DISPLAYCONFIG_SDR_WHITE_LEVEL>(),
+                self.target.adapter,
+                self.target.target,
+            ),
+            SDRWhiteLevel: 0,
+        };
+        let code = unsafe { display::DisplayConfigGetDeviceInfo(from_mut(&mut info).cast()) };
+        if code != 0 {
+            return Err(sdr_windows_error("读取", code));
+        }
+        Ok(info.SDRWhiteLevel)
+    }
+
+    pub fn read(&mut self) -> Result<u32, String> {
+        read_bound_sdr(|| self.verify_target(), || self.read_raw())
+    }
+
+    // Call immediately after binding or checking this path. An HDR switch
+    // during the read can leave Windows reporting a remembered SDR white level.
+    pub(crate) fn read_active_level(&self) -> Result<Option<u32>, String> {
+        let enabled = sdr_hdr_enabled(&self.target)?;
+        let raw = enabled.then(|| self.read_raw()).transpose()?;
+        if enabled != sdr_hdr_enabled(&self.target)? {
+            return Err("读取 SDR 白级时 HDR 状态已变化，请重试".into());
+        }
+        self.verify_target()?;
+        if let Some(raw) = raw.filter(|raw| !sdr_white::valid_raw(*raw)) {
+            return Err(format!("当前 SDR 白级原始值 {raw} 超出可恢复量程"));
+        }
+        Ok(raw)
+    }
+
+    pub fn write(&mut self, raw: u32, current: &dyn Fn() -> bool) -> Result<(), String> {
+        if !sdr_white::valid_raw(raw) {
+            return Err("目标 SDR 白级超出可恢复量程".into());
+        }
+        self.verify_target()?;
+        if !sdr_hdr_enabled(&self.target)? {
+            return Err("请先在 Windows 设置中启用该显示器的 HDR，再调整 SDR 白级".into());
+        }
+        let info = SetSdrWhiteLevel {
+            header: header(
+                SET_SDR_WHITE_LEVEL,
+                size_of::<SetSdrWhiteLevel>(),
+                self.target.adapter,
+                self.target.target,
+            ),
+            raw,
+            final_value: 1,
+            padding: [0; 3],
+        };
+        dispatch_sdr_write(
+            || self.verify_target(),
+            current,
+            || {
+                let code = unsafe { display::DisplayConfigSetDeviceInfo(from_ref(&info).cast()) };
+                if code != 0 {
+                    return Err(sdr_windows_error("写入", code));
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+impl sdr_white::Display for BoundSdr {
+    fn hdr_enabled(&self) -> Result<bool, String> {
+        self.verify_target()?;
+        sdr_hdr_enabled(&self.target)
+    }
+
+    fn read(&mut self) -> Result<u32, String> {
+        BoundSdr::read(self)
+    }
+
+    fn write(&mut self, raw: u32, current: &dyn Fn() -> bool) -> Result<(), String> {
+        BoundSdr::write(self, raw, current)
+    }
+
+    fn read_after_write(
+        &mut self,
+        expected: u32,
+        current: &dyn Fn() -> bool,
+    ) -> Result<u32, String> {
+        let started = Instant::now();
+        loop {
+            match BoundSdr::read(self) {
+                Ok(actual) if actual == expected || !current() => return Ok(actual),
+                Ok(actual) if started.elapsed() >= Duration::from_millis(600) => return Ok(actual),
+                Err(error) if !current() || started.elapsed() >= Duration::from_millis(600) => {
+                    return Err(error);
+                }
+                _ => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn collect_monitor(
     monitor: HMONITOR,
     _dc: HDC,
@@ -725,7 +1021,7 @@ fn reusable_snapshot(
     previous == Some(current)
         && entries
             .iter()
-            .all(|d| d.kind != Kind::Hdr && has_resource(d))
+            .all(|d| d.kind != Kind::Hdr && d.access == BrightnessAccess::Dxva2 && has_resource(d))
 }
 fn validate_recovery_entries(access: &DeviceAccess, entries: &[Device]) -> Result<(), String> {
     let mut identities = BTreeSet::new();
@@ -738,6 +1034,17 @@ fn validate_recovery_entries(access: &DeviceAccess, entries: &[Device]) -> Resul
         }
         if d.min > d.value
             || d.value > d.max
+            || (d.access.is_vcp()
+                && (d.kind != Kind::External
+                    || d.min != 0
+                    || !(1..=u32::from(u16::MAX)).contains(&d.max)
+                    || !d
+                        .access
+                        .vcp_code()
+                        .is_some_and(BrightnessAccess::is_safe_custom_vcp)
+                    || d.id
+                        .strip_prefix("ddc:")
+                        .is_none_or(|id| !valid_display_id(id))))
             || match d.kind {
                 Kind::External => false,
                 Kind::Internal => d.min != 0 || d.max != 100,
@@ -759,20 +1066,109 @@ fn validate_target_identities(topology: &[Target]) -> Result<(), String> {
     }
     Ok(())
 }
-type BoundExternal<P> = (BTreeMap<String, P>, BTreeMap<String, (u32, u32)>);
+const DDC_BRIGHTNESS_CODE: u8 = 0x10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExternalBrightnessRange {
+    access: BrightnessAccess,
+    min: u32,
+    max: u32,
+}
+
+impl ExternalBrightnessRange {
+    fn from_device(device: &Device) -> Self {
+        Self {
+            access: device.access,
+            min: device.min,
+            max: device.max,
+        }
+    }
+
+    fn matches_device(self, device: &Device) -> bool {
+        self.access == device.access
+            && (self.min..=self.max).contains(&device.value)
+            && (!self.access.is_vcp() || self == Self::from_device(device))
+    }
+
+    fn sample(handle: HANDLE, access: BrightnessAccess) -> Result<(Self, u32), String> {
+        let (min, value, max) = match access.vcp_code() {
+            None => Native::ddc_read(handle)?,
+            Some(code) => {
+                // The continuous VCP reply supplies a current value and a
+                // maximum. Only explicit VCP routes use a zero-based range.
+                let reading = read_vcp(handle, code)?;
+                let maximum = reading
+                    .maximum
+                    .ok_or_else(|| format!("DDC/CI VCP 0x{code:02X} 亮度量程无效"))?;
+                (0, reading.current, maximum)
+            }
+        };
+        Ok((Self { access, min, max }, value))
+    }
+
+    fn verify_live_range(self, live: Self) -> Result<(), String> {
+        if let Some(code) = self.access.vcp_code() {
+            if self != live {
+                return Err(format!(
+                    "DDC/CI VCP 0x{code:02X} 亮度量程已从 {}–{} 变为 {}–{}，保留恢复记录",
+                    self.min, self.max, live.min, live.max
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read(self, handle: HANDLE) -> Result<u32, String> {
+        let (live, value) = Self::sample(handle, self.access)?;
+        self.verify_live_range(live)?;
+        Ok(value)
+    }
+
+    fn write(self, handle: HANDLE, value: u32) -> Result<(), String> {
+        if !(self.min..=self.max).contains(&value) {
+            return Err("原亮度超出现设备范围，保留恢复记录".into());
+        }
+        match self.access.vcp_code() {
+            None => {
+                if unsafe { display::SetMonitorBrightness(handle, value) } == 0 {
+                    return Err(os_error("DDC 调光失败"));
+                }
+            }
+            Some(code) => {
+                if unsafe { display::SetVCPFeature(handle, code, value) } == 0 {
+                    return Err(os_error(&format!("DDC/CI VCP 0x{code:02X} 调光失败")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ExternalBrightnessBinding<P> {
+    physical: P,
+    range: ExternalBrightnessRange,
+}
+
+type BoundExternal<P> = BTreeMap<String, ExternalBrightnessBinding<P>>;
+
 fn bind_external_baselines<P>(
     entries: &[Device],
     mut candidates: BTreeMap<String, P>,
 ) -> BoundExternal<P> {
-    let mut physical = BTreeMap::new();
-    let mut ranges = BTreeMap::new();
-    for device in entries.iter().filter(|d| d.kind == Kind::External) {
-        if let Some(resource) = candidates.remove(&normalized(&device.id)) {
-            ranges.insert(device.id.clone(), (device.min, device.max));
-            physical.insert(device.id.clone(), resource);
-        }
-    }
-    (physical, ranges)
+    entries
+        .iter()
+        .filter(|d| d.kind == Kind::External)
+        .filter_map(|device| {
+            let physical = candidates.remove(&normalized(&device.id))?;
+            Some((
+                device.id.clone(),
+                ExternalBrightnessBinding {
+                    physical,
+                    range: ExternalBrightnessRange::from_device(device),
+                },
+            ))
+        })
+        .collect()
 }
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct NativeStats {
@@ -780,17 +1176,269 @@ pub struct NativeStats {
     pub reused_restores: u32,
     pub restore_rebinds: u32,
 }
+
+pub type VcpReports = BTreeMap<String, Result<VcpReport, String>>;
+
 #[derive(Default)]
 struct ExternalScan {
     inventory: Inventory,
-    physical: BTreeMap<String, Physical>,
-    ranges: BTreeMap<String, (u32, u32)>,
+    brightness: BoundExternal<Physical>,
     targets: BTreeMap<String, Target>,
+    vcp_reports: VcpReports,
+}
+
+/// A physical binding for one request, with a fresh read before each write.
+#[derive(Debug)]
+pub struct BoundVcp {
+    id: String,
+    target: Target,
+    physical: Physical,
+    writable: BTreeMap<u8, AdvertisedVcp>,
+    last_read: Option<(u8, VcpReading)>,
+}
+
+impl BoundVcp {
+    pub fn report(&mut self) -> Result<VcpReport, String> {
+        self.report_with_custom(None)
+    }
+
+    pub fn report_with_custom(&mut self, custom: Option<u8>) -> Result<VcpReport, String> {
+        self.writable.clear();
+        self.last_read = None;
+        let handle = self.physical.handle();
+        let mut report = Native::read_vcp_capabilities(handle)?;
+        if let Some(code) = custom {
+            if !report
+                .advertised
+                .iter()
+                .any(|feature| feature.code == code && feature.is_custom_candidate())
+            {
+                return Err(format!("未声明可读取的自定义 VCP 0x{code:02X}"));
+            }
+            report.readbacks.push(VcpReadback {
+                code,
+                value: read_vcp(handle, code).and_then(|reading| {
+                    reading
+                        .maximum
+                        .map(|_| reading)
+                        .ok_or_else(|| format!("VCP 0x{code:02X} 缺少连续读数与量程"))
+                }),
+            });
+        }
+        self.writable.extend(
+            report
+                .advertised
+                .iter()
+                .filter(|feature| {
+                    matches!(feature.code, 0x12 | 0x60 | 0x62)
+                        || custom == Some(feature.code) && feature.is_custom_candidate()
+                })
+                .map(|feature| (feature.code, feature.clone())),
+        );
+        Ok(report)
+    }
+
+    fn validate(&self, device_id: &str, code: u8) -> Result<&AdvertisedVcp, String> {
+        if !self.id.eq_ignore_ascii_case(device_id) {
+            return Err("VCP 设备身份与当前绑定不一致".into());
+        }
+        self.writable
+            .get(&code)
+            .ok_or_else(|| format!("VCP 0x{code:02X} 未声明为可用的显示属性"))
+    }
+
+    fn verify_target(&self) -> Result<(), String> {
+        let topology = targets()?;
+        validate_target_identities(&topology)?;
+        if topology.iter().any(|target| {
+            self.target.id.eq_ignore_ascii_case(&target.id)
+                && self.target.source.eq_ignore_ascii_case(&target.source)
+                && self.target.adapter == target.adapter
+                && self.target.target == target.target
+                && !target.internal
+        }) {
+            Ok(())
+        } else {
+            Err("VCP 显示器连接已变化，未写入设备".into())
+        }
+    }
+}
+
+impl VcpBackend for BoundVcp {
+    fn read(&mut self, device_id: &str, code: u8) -> Result<VcpReading, String> {
+        self.last_read = None;
+        self.validate(device_id, code)?;
+        let reading = read_vcp(self.physical.handle(), code)?;
+        self.last_read = Some((code, reading.clone()));
+        Ok(reading)
+    }
+
+    fn write(&mut self, device_id: &str, code: u8, value: u32) -> Result<(), String> {
+        let (_, reading) = self
+            .last_read
+            .take()
+            .filter(|(read_code, _)| *read_code == code)
+            .ok_or("VCP 缺少同一属性的实时读数")?;
+        let feature = self.validate(device_id, code)?;
+        feature.validate_write(&reading, reading.current)?;
+        feature.validate_write(&reading, value)?;
+        self.verify_target()?;
+        if unsafe { display::SetVCPFeature(self.physical.handle(), code, value) } == 0 {
+            return Err(os_error(&format!("DDC/CI VCP 0x{code:02X} 写入失败")));
+        }
+        Ok(())
+    }
+
+    fn write_recovery(&mut self, device_id: &str, code: u8, value: u32) -> Result<(), String> {
+        let (_, reading) = self
+            .last_read
+            .take()
+            .filter(|(read_code, _)| *read_code == code)
+            .ok_or("VCP 缺少同一属性的实时读数")?;
+        let feature = self.validate(device_id, code)?;
+        // Recovery may restore from an out-of-range/unadvertised post-failure state;
+        // validate the target original value rather than blocking on broken `reading.current`.
+        feature.validate_write(&reading, value)?;
+        self.verify_target()?;
+        if unsafe { display::SetVCPFeature(self.physical.handle(), code, value) } == 0 {
+            return Err(os_error(&format!("DDC/CI VCP 0x{code:02X} 写入失败")));
+        }
+        Ok(())
+    }
+
+    fn read_after_write(
+        &mut self,
+        device_id: &str,
+        code: u8,
+        expected: u32,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<VcpReading, String> {
+        // MCCS 2.2a §6.3 recommends >= 50 ms settle time after SetVCPFeature.
+        let started = Instant::now();
+        loop {
+            match self.read(device_id, code) {
+                Ok(reading) if reading.current == expected || !is_current() => return Ok(reading),
+                Ok(reading) if started.elapsed() >= Duration::from_millis(500) => {
+                    return Ok(reading);
+                }
+                Err(error) if !is_current() || started.elapsed() >= Duration::from_millis(500) => {
+                    return Err(error);
+                }
+                _ => thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+}
+
+fn read_vcp(handle: HANDLE, code: u8) -> Result<VcpReading, String> {
+    let mut current = 0;
+    let mut maximum = 0;
+    let mut code_type = display::MC_MOMENTARY;
+    let success = unsafe {
+        display::GetVCPFeatureAndVCPFeatureReply(
+            handle,
+            code,
+            Some(&mut code_type),
+            &mut current,
+            Some(&mut maximum),
+        )
+    };
+    if success == 0 {
+        return Err(os_error(&format!("DDC/CI VCP 0x{code:02X} 读取失败")));
+    }
+    // Discrete controls ignore the optional maximum even if the driver sets it.
+    let maximum = ((matches!(code, DDC_BRIGHTNESS_CODE | 0x12 | 0x62) || is_custom_vcp_code(code))
+        && code_type == display::MC_SET_PARAMETER
+        && (1..=u32::from(u16::MAX)).contains(&maximum)
+        && current <= maximum)
+        .then_some(maximum);
+    Ok(VcpReading { current, maximum })
+}
+
+const DDC_POWER_CODE: u8 = 0xD6;
+const DDC_WAKE: u32 = 0x01;
+const DDC_DPMS_OFF: u32 = 0x04;
+const DDC_POWER_OFF: u32 = 0x05;
+const DDC_POWER_CANCELLED: &str = "物理电源请求已取消";
+
+fn execute_ddc_power(
+    request: &mut PhysicalRequestResult,
+    advertised: &[AdvertisedVcp],
+    off_mode: DdcOffMode,
+    current: &(dyn Fn() -> bool + Sync),
+    mut read: impl FnMut() -> Result<VcpReading, String>,
+    verify_target: impl FnOnce() -> Result<(), String>,
+    write: impl FnOnce(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let feature = advertised
+        .iter()
+        .find(|feature| feature.code == DDC_POWER_CODE)
+        .ok_or("目标显示器未声明 DDC/CI 电源属性 0xD6")?;
+    let before = read()?;
+    if !current() {
+        return Err(DDC_POWER_CANCELLED.into());
+    }
+    if !(DDC_WAKE..=DDC_POWER_OFF).contains(&before.current) {
+        return Err(format!("DDC/CI 电源原始读数无效：0x{:02X}", before.current));
+    }
+    let expected = match (request.requested, off_mode) {
+        (PhysicalPower::On, _) => DDC_WAKE,
+        (PhysicalPower::Off, DdcOffMode::PowerOff) => DDC_POWER_OFF,
+        (PhysicalPower::Off, DdcOffMode::DpmsOff) => DDC_DPMS_OFF,
+    };
+    feature.validate_write(&before, expected)?;
+    if request.requested == PhysicalPower::Off {
+        // The journal restores this device with the canonical wake command.
+        feature.validate_write(&before, DDC_WAKE)?;
+    }
+    verify_target()?;
+    if !current() {
+        return Err(DDC_POWER_CANCELLED.into());
+    }
+    if expected != DDC_POWER_OFF && before.current == expected {
+        request.confirmed = true;
+        return Ok(());
+    }
+    if let Err(error) = write(expected) {
+        request.reconnect_required = request.requested == PhysicalPower::Off;
+        return Err(error);
+    }
+    request.sent = true;
+    if expected == DDC_POWER_OFF {
+        // MCCS 2.2a §8.3 treats 0x05 like the monitor's power button.
+        // Communication may stop and the display may need a manual wake.
+        request.reconnect_required = true;
+        return Ok(());
+    }
+    let verify_started = Instant::now();
+    loop {
+        match read() {
+            Ok(after) if after.current == expected => {
+                request.confirmed = true;
+                return Ok(());
+            }
+            Ok(after) => {
+                if !current() || verify_started.elapsed() >= Duration::from_millis(800) {
+                    return Err(format!(
+                        "DDC/CI 0xD6 请求 0x{expected:02X}，回读 0x{:02X}",
+                        after.current
+                    ));
+                }
+            }
+            Err(error) => {
+                if !current() || verify_started.elapsed() >= Duration::from_millis(800) {
+                    request.reconnect_required = true;
+                    return Err(format!("DDC/CI 0xD6 已发送，无法确认电源状态：{error}"));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
 }
 
 pub struct Native {
-    physical: BTreeMap<String, Physical>,
-    ranges: BTreeMap<String, (u32, u32)>,
+    brightness: BoundExternal<Physical>,
+    brightness_preferences: BTreeMap<String, BrightnessAccess>,
     targets: BTreeMap<String, Target>,
     wmi: Option<Wmi>,
     access: DeviceAccess,
@@ -801,8 +1449,8 @@ pub struct Native {
 impl Native {
     pub fn new(test_mode: bool) -> Self {
         Self {
-            physical: BTreeMap::new(),
-            ranges: BTreeMap::new(),
+            brightness: BTreeMap::new(),
+            brightness_preferences: BTreeMap::new(),
             targets: BTreeMap::new(),
             wmi: None,
             access: DeviceAccess::default(),
@@ -822,6 +1470,272 @@ impl Native {
     pub fn stats(&self) -> NativeStats {
         self.stats
     }
+
+    fn read_vcp_advertisement(handle: HANDLE) -> Result<Vec<AdvertisedVcp>, String> {
+        let mut length = 0;
+        if unsafe { display::GetCapabilitiesStringLength(handle, &mut length) } == 0 {
+            return Err(os_error("DDC/CI VCP 能力长度读取失败"));
+        }
+        if !(2..=65_536).contains(&length) {
+            return Err(format!("DDC/CI 能力字符串长度异常：{length}"));
+        }
+        let mut buffer = vec![0_u8; length as usize];
+        if unsafe { display::CapabilitiesRequestAndCapabilitiesReply(handle, &mut buffer) } == 0 {
+            return Err(os_error("DDC/CI VCP 能力读取失败"));
+        }
+        let length = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or("DDC/CI 能力字符串缺少结束符")?;
+        // Non-UTF-8 OEM/Latin-1 bytes inside model(...) metadata must not abort ASCII vcp(...) parsing.
+        let text = String::from_utf8_lossy(&buffer[..length]);
+        parse_capabilities(&text)
+    }
+
+    /// Read the MCCS advertisement from a bound device.
+    fn read_vcp_capabilities(handle: HANDLE) -> Result<VcpReport, String> {
+        let advertised = Self::read_vcp_advertisement(handle)?;
+        Ok(Self::read_vcp_report(handle, advertised))
+    }
+
+    fn read_vcp_report(handle: HANDLE, advertised: Vec<AdvertisedVcp>) -> VcpReport {
+        let readbacks = read_advertised_values(&advertised, |code| read_vcp(handle, code));
+        VcpReport {
+            advertised,
+            readbacks,
+        }
+    }
+
+    pub fn probe(&mut self) -> Result<(Inventory, VcpReports), String> {
+        self.scan_with_access(ScanRequest::all(), self.access.clone(), true)
+    }
+
+    pub fn bind_sdr(&self, device_id: &str) -> Result<BoundSdr, String> {
+        BoundSdr::bind(self.sdr_identity(device_id)?)
+    }
+
+    fn sdr_identity<'a>(&self, device_id: &'a str) -> Result<&'a str, String> {
+        self.ensure_allowed(device_id, Kind::Hdr)?;
+        let id = device_id
+            .strip_prefix("hdr:")
+            .filter(|id| valid_display_id(id))
+            .ok_or("SDR 白级绑定需要完整的 hdr: 显示器身份")?;
+        if self.test_mode {
+            return Err("测试模式禁止访问真实 SDR 白级设备".into());
+        }
+        Ok(id)
+    }
+
+    fn apply_with_sdr<R>(
+        &mut self,
+        changes: &[SdrChange],
+        current: &(dyn Fn() -> bool + Sync),
+        local: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Vec<SdrChangeResult>) {
+        if changes.is_empty() {
+            return (local(self), Vec::new());
+        }
+        let batch_start = Instant::now();
+        let mut counts = BTreeMap::<_, usize>::new();
+        for change in changes {
+            *counts.entry(normalized(&change.device_id)).or_default() += 1;
+        }
+        let checked: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                let id = self.sdr_identity(&change.device_id)?;
+                if counts[&normalized(&change.device_id)] > 1 {
+                    return Err("同一显示器收到重复的 SDR 白级请求".into());
+                }
+                if !sdr_white::valid_raw(change.before) || !sdr_white::valid_raw(change.value) {
+                    return Err("SDR 白级原始值或目标值超出可恢复量程".into());
+                }
+                Ok(id)
+            })
+            .collect();
+        let jobs = changes
+            .iter()
+            .zip(&checked)
+            .filter_map(|(change, check)| check.as_ref().ok().map(|&id| (change, id)))
+            .collect();
+        // SDR and DDC jobs overlap while WMI stays on the calling thread.
+        let (results, local) = parallel_with_local(
+            jobs,
+            |(change, id)| {
+                if !current() {
+                    return SdrChangeResult {
+                        logical_id: change.logical_id.clone(),
+                        device_id: change.device_id.clone(),
+                        requested: change.value,
+                        before: change.before,
+                        after: None,
+                        confirmed: false,
+                        verify_reads: 0,
+                        elapsed_ms: batch_start.elapsed().as_secs_f64() * 1000.0,
+                        error: None,
+                    };
+                }
+                let mut bound = match BoundSdr::bind(id) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        return SdrChangeResult::failed(
+                            change,
+                            format!("{}：{error}", change.name),
+                        );
+                    }
+                };
+                confirm_sdr_change_after_snapshot(
+                    &mut bound,
+                    change,
+                    current,
+                    batch_start,
+                    |bound| {
+                        bound.verify_target()?;
+                        bound
+                            .read_active_level()?
+                            .ok_or_else(|| SDR_HDR_INACTIVE.into())
+                    },
+                    |bound, value| bound.write(value, current),
+                )
+            },
+            || local(self),
+        );
+        let mut results = results.into_iter();
+        let output: Vec<_> = changes
+            .iter()
+            .zip(checked)
+            .map(|(change, check)| match check {
+                Ok(_) => match results.next() {
+                    Some(Ok(result)) => result,
+                    _ => SdrChangeResult::failed(
+                        change,
+                        "SDR 调光线程无法启动或异常结束，恢复记录已保留".into(),
+                    ),
+                },
+                Err(error) => SdrChangeResult::failed(change, error),
+            })
+            .collect();
+        if output.iter().any(|result| !result.confirmed) {
+            self.snapshot = None;
+        }
+        (local, output)
+    }
+
+    /// Acquire only the requested, uniquely mapped external monitor. Discovery
+    /// here never relies on the high-level brightness API or its handle cache.
+    pub fn bind_vcp(&self, device_id: &str) -> Result<BoundVcp, String> {
+        self.ensure_allowed(device_id, Kind::External)?;
+        let id = device_id
+            .strip_prefix("ddc:")
+            .filter(|id| valid_display_id(id))
+            .ok_or("VCP 绑定要求完整的 ddc: 显示器身份")?;
+        if self.test_mode {
+            return Err("测试模式禁止访问真实 VCP 设备".into());
+        }
+        let selected = [id.to_owned()];
+        let access = self.access.selected(Some(&selected));
+        let expected_id = normalized(device_id);
+        let topology = targets()?;
+        let (mut monitors, warnings) = discover_physical(&topology, &access)?;
+        let (_, physical) = monitors.remove(&expected_id).ok_or_else(|| {
+            if warnings.is_empty() {
+                "VCP 显示器已断开或无法唯一绑定".into()
+            } else {
+                format!("VCP 显示器无法绑定：{}", warnings.join("；"))
+            }
+        })?;
+        let target = topology
+            .into_iter()
+            .find(|target| target.id.eq_ignore_ascii_case(id) && !target.internal)
+            .ok_or("无法核对已绑定的 VCP 显示器路径")?;
+        Ok(BoundVcp {
+            id: expected_id,
+            target,
+            physical,
+            writable: BTreeMap::new(),
+            last_read: None,
+        })
+    }
+
+    /// Apply DDC/CI power only to the independently selected external
+    /// identities. An absent or empty selection sends no requests. The caller
+    /// must persist recovery state before invoking this method.
+    pub fn apply_selected_ddc_power(
+        &mut self,
+        selected: Option<&[String]>,
+        power: PhysicalPower,
+        off_mode: DdcOffMode,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> PhysicalOperationResult {
+        let mut seen = BTreeSet::new();
+        let mut connected_after = Vec::new();
+        let mut pending_after = Vec::new();
+        let mut requests = Vec::new();
+        for id in selected.unwrap_or_default() {
+            let mut request = PhysicalRequestResult {
+                device_id: id.clone(),
+                path: PhysicalPath::DdcCiVcpD6,
+                requested: power,
+                sent: false,
+                confirmed: false,
+                reconnect_required: false,
+                error: None,
+            };
+            let mut reachable = false;
+            request.error = (|| {
+                if !current() {
+                    return Err(DDC_POWER_CANCELLED.into());
+                }
+                let stripped = id
+                    .split_once(':')
+                    .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("ddc"))
+                    .map_or(id.as_str(), |(_, rest)| rest);
+                let id = format!("ddc:{stripped}");
+                if !seen.insert(normalized(&id)) {
+                    return Err("物理电源请求包含重复显示器身份".into());
+                }
+                let binding = self.bind_vcp(&id)?;
+                let handle = binding.physical.handle();
+                let advertised = Self::read_vcp_advertisement(handle)?;
+                execute_ddc_power(
+                    &mut request,
+                    &advertised,
+                    off_mode,
+                    current,
+                    || {
+                        let reading = read_vcp(handle, DDC_POWER_CODE);
+                        reachable = reading.is_ok();
+                        reading
+                    },
+                    || binding.verify_target(),
+                    |value| {
+                        if unsafe { display::SetVCPFeature(handle, DDC_POWER_CODE, value) } == 0 {
+                            return Err(os_error("DDC/CI VCP 0xD6 写入失败"));
+                        }
+                        Ok(())
+                    },
+                )
+            })()
+            .err();
+            if request.sent || request.reconnect_required {
+                self.snapshot = None;
+            }
+            if reachable && !request.reconnect_required {
+                connected_after.push(id.clone());
+            }
+            if !request.confirmed
+                && (request.reconnect_required || request.sent || power == PhysicalPower::On)
+            {
+                pending_after.push(id.clone());
+            }
+            requests.push(request);
+        }
+        PhysicalOperationResult {
+            requests,
+            connected_after,
+            pending_after,
+        }
+    }
     fn ensure_allowed(&self, id: &str, kind: Kind) -> Result<(), String> {
         if self.access.allows(id, kind) {
             Ok(())
@@ -834,6 +1748,11 @@ impl Native {
             let (mut min, mut value, mut max) = (0, 0, 0);
             if display::GetMonitorBrightness(handle, &mut min, &mut value, &mut max) == 0 {
                 return Err(os_error("DDC 亮度读取失败"));
+            }
+            if min >= max || !(min..=max).contains(&value) {
+                return Err(format!(
+                    "DDC 亮度读数或量程无效（{value}，范围 {min}–{max}）"
+                ));
             }
             Ok((min, value, max))
         }
@@ -878,8 +1797,7 @@ impl Native {
     fn rebind_resources(&mut self, entries: &[Device]) -> Result<Vec<String>, String> {
         validate_recovery_entries(&self.access, entries)?;
         self.snapshot = None;
-        self.physical.clear();
-        self.ranges.clear();
+        self.brightness.clear();
         self.targets.clear();
         if let Some(wmi) = &mut self.wmi {
             wmi.paths.clear();
@@ -895,11 +1813,11 @@ impl Native {
         let request = ScanRequest::from_devices(entries);
         let mut warnings = Vec::new();
         let topology = if request.external || request.hdr {
-            match targets() {
-                Ok(topology) => {
-                    validate_target_identities(&topology)?;
-                    topology
-                }
+            match targets().and_then(|topology| {
+                validate_target_identities(&topology)?;
+                Ok(topology)
+            }) {
+                Ok(topology) => topology,
                 Err(error) => {
                     warnings.push(error);
                     Vec::new()
@@ -908,24 +1826,25 @@ impl Native {
         } else {
             Vec::new()
         };
-        let jobs = if request.external {
+        let jobs = if request.external && !topology.is_empty() {
             vec![()]
         } else {
             Vec::new()
         };
         let (external, internal) = parallel_with_local(
             jobs,
-            |_| discover_physical(&topology, &access),
+            |_| rebind_external_brightness(&topology, &access, entries),
             || self.rebind_internal(&access, request.internal),
         );
         if let Some(result) = external.into_iter().next() {
-            let (candidates, notes) = result.map_err(|_| "外屏绑定线程异常结束")??;
-            warnings.extend(notes);
-            let candidates = candidates
-                .into_iter()
-                .map(|(id, (_, physical))| (id, physical))
-                .collect();
-            (self.physical, self.ranges) = bind_external_baselines(entries, candidates);
+            match result {
+                Ok(Ok((bindings, notes))) => {
+                    warnings.extend(notes);
+                    self.brightness = bindings;
+                }
+                Ok(Err(error)) => warnings.push(format!("外屏绑定不可用：{error}")),
+                Err(_) => warnings.push("外屏绑定线程异常结束".into()),
+            }
         }
         if let Err(error) = internal {
             warnings.push(format!("内置屏绑定不可用：{error}"));
@@ -935,38 +1854,39 @@ impl Native {
                 .iter()
                 .find(|t| normalized(&format!("hdr:{}", t.id)) == normalized(&entry.id))
             {
-                self.targets.insert(entry.id.clone(), target.clone());
+                self.targets.insert(normalized(&entry.id), target.clone());
             }
         }
-        // Only metadata/resources were refreshed. Device.value and the journal
-        // remain the pre-dark baseline; no dimmed brightness is sampled here.
+        // Device.value and the journal retain the pre-dark baseline. VCP
+        // bindings validate the current range without retaining dimmed values.
         Ok(warnings)
     }
     fn scan_with_access(
         &mut self,
         mut request: ScanRequest,
         access: DeviceAccess,
-    ) -> Result<Inventory, String> {
+        probe_vcp: bool,
+    ) -> Result<(Inventory, VcpReports), String> {
         self.stats.full_scans = self.stats.full_scans.saturating_add(1);
         self.snapshot = None;
-        self.physical.clear();
-        self.ranges.clear();
+        self.brightness.clear();
         self.targets.clear();
         if let Some(wmi) = &mut self.wmi {
             wmi.paths.clear();
         }
         let mut inventory = Inventory::default();
+        let mut vcp_reports = VcpReports::new();
         if self.test_mode {
             inventory
                 .warnings
                 .push("测试模式：未修改亮度、HDR 或系统光标".into());
-            return Ok(inventory);
+            return Ok((inventory, vcp_reports));
         }
         request.external &= access.includes(Kind::External);
         request.internal &= access.includes(Kind::Internal);
         request.hdr &= access.includes(Kind::Hdr);
         if !request.external && !request.internal && !request.hdr {
-            return Ok(inventory);
+            return Ok((inventory, vcp_reports));
         }
         let (topology, verified) = match targets() {
             Ok(t) => (t, true),
@@ -982,18 +1902,27 @@ impl Native {
         };
         // Start discovery/HDR/physical enumeration before touching COM. The
         // original worker prepares WMI concurrently, without moving COM objects.
+        let brightness_preferences = self.brightness_preferences.clone();
         let (external, internal) = parallel_with_local(
             jobs,
-            |request| discover_external(&topology, request, &access),
+            |request| {
+                discover_external(
+                    &topology,
+                    request,
+                    &access,
+                    &brightness_preferences,
+                    probe_vcp,
+                )
+            },
             || self.scan_internal(&access, request.internal),
         );
         if let Some(external) = external.into_iter().next() {
             let external = external.map_err(|_| "外屏扫描线程异常结束")??;
             inventory.devices.extend(external.inventory.devices);
             inventory.warnings.extend(external.inventory.warnings);
-            self.physical = external.physical;
-            self.ranges = external.ranges;
+            self.brightness = external.brightness;
             self.targets = external.targets;
+            vcp_reports = external.vcp_reports;
         }
         match internal {
             Ok(values) => {
@@ -1003,6 +1932,7 @@ impl Native {
                         id: format!("wmi:{id}"),
                         name: "内置屏".into(),
                         kind: Kind::Internal,
+                        access: BrightnessAccess::Dxva2,
                         min: 0,
                         value,
                         max: 100,
@@ -1015,19 +1945,31 @@ impl Native {
         if verified {
             self.snapshot = Some(topology_key(&topology));
         }
-        Ok(inventory)
+        Ok((inventory, vcp_reports))
+    }
+    fn brightness_binding(&self, id: &str) -> Option<&ExternalBrightnessBinding<Physical>> {
+        self.brightness.get(id).or_else(|| {
+            self.brightness
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(id))
+                .map(|(_, binding)| binding)
+        })
+    }
+    fn target_binding(&self, id: &str) -> Option<&Target> {
+        self.targets.get(id).or_else(|| {
+            self.targets
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(id))
+                .map(|(_, target)| target)
+        })
     }
     fn snapshot_covers(&self, entries: &[Device], current: &TopologyKey) -> bool {
         reusable_snapshot(self.snapshot.as_ref(), current, entries, |d| {
             self.access.allows(&d.id, d.kind)
                 && match d.kind {
-                    Kind::External => {
-                        self.physical.contains_key(&d.id)
-                            && self
-                                .ranges
-                                .get(&d.id)
-                                .is_some_and(|&(min, max)| min <= d.value && d.value <= max)
-                    }
+                    Kind::External => self
+                        .brightness_binding(&d.id)
+                        .is_some_and(|binding| binding.range.matches_device(d)),
                     Kind::Internal => {
                         self.wmi.as_ref().is_some_and(|wmi| {
                             wmi.preparation_error.is_none()
@@ -1060,12 +2002,10 @@ impl Native {
         }
         let result = (|| match kind {
             Kind::External => {
-                let physical = self
-                    .physical
-                    .get(id)
+                let binding = self
+                    .brightness_binding(id)
                     .ok_or("原外接屏已断开或无法唯一识别")?;
-                let &(min, max) = self.ranges.get(id).ok_or("外接屏范围未确认")?;
-                ddc_write(physical.handle(), value, min, max)
+                binding.range.write(binding.physical.handle(), value)
             }
             Kind::Internal => self.wmi.as_mut().ok_or("WMI 不可用")?.set(
                 id.strip_prefix("wmi:").ok_or("内置屏身份无效")?,
@@ -1073,7 +2013,7 @@ impl Native {
                 current,
             ),
             Kind::Hdr => {
-                let target = self.targets.get(id).ok_or("原 HDR 屏已断开")?;
+                let target = self.target_binding(id).ok_or("原 HDR 屏已断开")?;
                 let state = display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
                     header: header(
                         display::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
@@ -1098,15 +2038,326 @@ impl Native {
         result
     }
 }
-fn ddc_write(handle: HANDLE, value: u32, min: u32, max: u32) -> Result<(), String> {
-    if value < min || value > max {
-        return Err("原亮度超出现设备范围，保留恢复记录".into());
+
+#[cfg(test)]
+mod vcp_binding_tests {
+    use super::*;
+
+    #[test]
+    fn vcp_binding_rejects_non_full_monitor_identity_before_hardware_access() {
+        let native = Native::new(false);
+        assert!(native.bind_vcp("ddc:display3").is_err());
+        assert!(native
+            .bind_vcp("ddc:\\\\?\\DISPLAY#X#Y#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}")
+            .is_err());
     }
-    if unsafe { display::SetMonitorBrightness(handle, value) } == 0 {
-        return Err(os_error("DDC 调光失败"));
+
+    #[test]
+    fn vcp_test_backend_never_opens_a_real_monitor() {
+        let native = Native::new(true);
+        assert!(native
+            .bind_vcp(r"ddc:\\?\DISPLAY#X#Y#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}")
+            .unwrap_err()
+            .contains("测试模式"));
     }
-    Ok(())
 }
+
+#[cfg(test)]
+mod sdr_binding_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn sdr_binding_requires_an_allowed_full_identity_before_any_windows_call() {
+        const A: &str = r"hdr:\\?\DISPLAY#X#A#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        const B: &str = r"hdr:\\?\DISPLAY#X#B#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let native = Native::new(true);
+        assert!(native
+            .bind_sdr("hdr:DISPLAY3")
+            .unwrap_err()
+            .contains("完整"));
+        assert!(native.bind_sdr(A).unwrap_err().contains("测试模式"));
+        let native = Native::restricted_to(vec![A.into()]).unwrap();
+        assert!(native.bind_sdr(B).unwrap_err().contains("允许"));
+    }
+
+    #[test]
+    fn cancellation_during_final_topology_check_prevents_sdr_dispatch() {
+        let current = Cell::new(true);
+        let writes = Cell::new(0);
+        let result = dispatch_sdr_write(
+            || {
+                assert!(current.get());
+                current.set(false);
+                Ok(())
+            },
+            &|| current.get(),
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().contains("状态已变化"));
+        assert_eq!(writes.get(), 0);
+    }
+
+    #[test]
+    fn sdr_getter_value_is_rejected_if_the_same_connector_changes_identity() {
+        let connected = Cell::new("original");
+        let verify = || {
+            if connected.get() == "original" {
+                Ok(())
+            } else {
+                Err("原设备已移除".to_owned())
+            }
+        };
+        assert_eq!(read_bound_sdr(verify, || Ok(1763)).unwrap(), 1763);
+        let during_read = read_bound_sdr(verify, || {
+            connected.set("replacement");
+            Ok(1763)
+        });
+        assert_eq!(during_read.unwrap_err(), "原设备已移除");
+    }
+}
+
+#[cfg(test)]
+mod ddc_power_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn request(power: PhysicalPower) -> PhysicalRequestResult {
+        PhysicalRequestResult {
+            device_id: "test".into(),
+            path: PhysicalPath::DdcCiVcpD6,
+            requested: power,
+            sent: false,
+            confirmed: false,
+            reconnect_required: false,
+            error: None,
+        }
+    }
+
+    fn reading(current: u32) -> VcpReading {
+        VcpReading {
+            current,
+            maximum: None,
+        }
+    }
+
+    #[test]
+    fn on_can_confirm_already_awake_without_sending_a_write() {
+        let mut result = request(PhysicalPower::On);
+        let capabilities = parse_capabilities("(vcp(D6(01)))").unwrap();
+        execute_ddc_power(
+            &mut result,
+            &capabilities,
+            DdcOffMode::PowerOff,
+            &|| true,
+            || Ok(reading(1)),
+            || Ok(()),
+            |_| panic!("a confirmed state does not require a write"),
+        )
+        .unwrap();
+        assert!(result.confirmed);
+        assert!(!result.sent && !result.reconnect_required);
+    }
+
+    #[test]
+    fn off_requires_an_advertised_off_and_wake_value_and_a_valid_initial_read() {
+        use DdcOffMode::{DpmsOff, PowerOff};
+        for (mode, declaration, initial) in [
+            (PowerOff, "(vcp(12))", Ok(reading(1))),
+            (PowerOff, "(vcp(D6))", Ok(reading(1))),
+            (PowerOff, "(vcp(D6(01 04)))", Ok(reading(1))),
+            (DpmsOff, "(vcp(D6(01 05)))", Ok(reading(1))),
+            (PowerOff, "(vcp(D6(05)))", Ok(reading(1))),
+            (DpmsOff, "(vcp(D6(04)))", Ok(reading(4))),
+            (PowerOff, "(vcp(D6(01 05)))", Ok(reading(0))),
+            (PowerOff, "(vcp(D6(01 05)))", Err("disconnected".to_owned())),
+        ] {
+            let mut result = request(PhysicalPower::Off);
+            let capabilities = parse_capabilities(declaration).unwrap();
+            assert!(execute_ddc_power(
+                &mut result,
+                &capabilities,
+                mode,
+                &|| true,
+                || initial.clone(),
+                || Ok(()),
+                |_| panic!("ineligible display must not receive a write"),
+            )
+            .is_err());
+            assert!(!result.sent && !result.confirmed && !result.reconnect_required);
+        }
+    }
+
+    #[test]
+    fn physical_off_reports_dispatch_without_a_readback() {
+        let capabilities = parse_capabilities("(vcp(D6(01 04 05)))").unwrap();
+        for (initial, write) in [
+            (0x01, Ok(())),
+            (0x05, Ok(())),
+            (0x01, Err("driver timed out".into())),
+        ] {
+            let mut result = request(PhysicalPower::Off);
+            let driver_accepted_write = write.is_ok();
+            let current = AtomicBool::new(true);
+            let mut first_read = Some(reading(initial));
+            let execution = execute_ddc_power(
+                &mut result,
+                &capabilities,
+                DdcOffMode::PowerOff,
+                &|| current.load(Ordering::Relaxed),
+                || Ok(first_read.take().expect("0x05 must skip readback")),
+                || Ok(()),
+                |value| {
+                    assert_eq!(value, 0x05);
+                    current.store(false, Ordering::Relaxed);
+                    write
+                },
+            );
+            assert_eq!(execution.is_ok(), driver_accepted_write);
+            assert_eq!(result.sent, driver_accepted_write);
+            assert!(!result.confirmed && result.reconnect_required);
+            assert!(first_read.is_none());
+        }
+    }
+
+    #[test]
+    fn dpms_off_and_wake_require_exact_readback_after_dispatch() {
+        let capabilities = parse_capabilities("(vcp(D6(01 04 05)))").unwrap();
+        for (power, before, target) in [
+            (PhysicalPower::Off, 0x01, 0x04),
+            (PhysicalPower::On, 0x04, 0x01),
+        ] {
+            for (after, confirmed, reconnect) in [
+                (Ok(reading(target)), true, false),
+                (Ok(reading(before)), false, false),
+                (Ok(reading(0x05)), false, false),
+                (Err("disconnected".into()), false, true),
+            ] {
+                let mut result = request(power);
+                let current = AtomicBool::new(true);
+                let mut reads = [Ok(reading(before)), after].into_iter();
+                let execution = execute_ddc_power(
+                    &mut result,
+                    &capabilities,
+                    DdcOffMode::DpmsOff,
+                    &|| current.load(Ordering::Relaxed),
+                    || reads.next().expect("only initial and confirmation reads"),
+                    || Ok(()),
+                    |value| {
+                        assert_eq!(value, target);
+                        current.store(false, Ordering::Relaxed);
+                        Ok(())
+                    },
+                );
+                assert_eq!(execution.is_ok(), confirmed);
+                assert_eq!(
+                    (result.sent, result.confirmed, result.reconnect_required),
+                    (true, confirmed, reconnect)
+                );
+                assert!(reads.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn physical_power_reports_every_explicit_identity_in_test_mode() {
+        let mut native = Native::new(true);
+        let bare = r"\\?\DISPLAY#X#Y#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let ids = [bare.to_owned(), format!("ddc:{bare}"), "DISPLAY3".into()];
+        assert!(native
+            .apply_selected_ddc_power(None, PhysicalPower::Off, DdcOffMode::PowerOff, &|| true)
+            .requests
+            .is_empty());
+        let result = native.apply_selected_ddc_power(
+            Some(&ids),
+            PhysicalPower::Off,
+            DdcOffMode::PowerOff,
+            &|| true,
+        );
+        assert!(result.connected_after.is_empty() && result.pending_after.is_empty());
+        assert_eq!(result.requests.len(), ids.len());
+        for (request, id) in result.requests.iter().zip(&ids) {
+            assert_eq!(&request.device_id, id);
+            assert!(request.error.is_some());
+            assert!(!request.sent && !request.confirmed && !request.reconnect_required);
+        }
+        assert!(result.requests[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("测试模式"));
+        assert!(result.requests[1].error.as_ref().unwrap().contains("重复"));
+    }
+
+    #[test]
+    fn cancelled_requests_skip_binding_and_keep_wake_targets_pending() {
+        let mut native = Native::new(true);
+        let ids = [
+            r"\\?\DISPLAY#X#Y#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+            r"ddc:\\?\DISPLAY#Z#A#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+        ];
+        for power in [PhysicalPower::Off, PhysicalPower::On] {
+            let result =
+                native.apply_selected_ddc_power(Some(&ids), power, DdcOffMode::PowerOff, &|| false);
+            assert!(result.connected_after.is_empty());
+            match power {
+                PhysicalPower::Off => assert!(result.pending_after.is_empty()),
+                PhysicalPower::On => assert_eq!(result.pending_after, ids),
+            }
+            assert_eq!(result.requests.len(), ids.len());
+            for (request, id) in result.requests.iter().zip(&ids) {
+                assert_eq!(&request.device_id, id);
+                assert_eq!(request.error.as_deref(), Some(DDC_POWER_CANCELLED));
+                assert!(!request.sent && !request.confirmed && !request.reconnect_required);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_read_or_topology_check_prevents_write_and_confirmation() {
+        let capabilities = parse_capabilities("(vcp(D6(01 05)))").unwrap();
+        for (cancel_during_read, power) in [
+            (true, PhysicalPower::Off),
+            (false, PhysicalPower::Off),
+            (false, PhysicalPower::On),
+        ] {
+            let mut result = request(power);
+            let current = AtomicBool::new(true);
+            let mut verified = false;
+            let mut writes = 0;
+            let error = execute_ddc_power(
+                &mut result,
+                &capabilities,
+                DdcOffMode::PowerOff,
+                &|| current.load(Ordering::Relaxed),
+                || {
+                    if cancel_during_read {
+                        current.store(false, Ordering::Relaxed);
+                    }
+                    Ok(reading(1))
+                },
+                || {
+                    verified = true;
+                    current.store(false, Ordering::Relaxed);
+                    Ok(())
+                },
+                |_| {
+                    writes += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error, DDC_POWER_CANCELLED);
+            assert_eq!(verified, !cancel_during_read);
+            assert_eq!(writes, 0);
+            assert!(!result.sent && !result.confirmed && !result.reconnect_required);
+        }
+    }
+}
+
 /// DDC jobs run on scoped threads; COM work stays on the calling worker.
 /// Returning joins every job, including when a sibling returns an error.
 fn parallel_with_local<J: Send, R: Send, L>(
@@ -1135,6 +2386,8 @@ fn discover_external(
     topology: &[Target],
     request: ScanRequest,
     access: &DeviceAccess,
+    brightness_preferences: &BTreeMap<String, BrightnessAccess>,
+    probe_vcp: bool,
 ) -> Result<ExternalScan, String> {
     validate_target_identities(topology)?;
     let mut out = ExternalScan::default();
@@ -1150,6 +2403,7 @@ fn discover_external(
                         id: id.clone(),
                         name: format!("{} HDR", target.name),
                         kind: Kind::Hdr,
+                        access: BrightnessAccess::Dxva2,
                         min: 0,
                         value,
                         max: 1,
@@ -1167,32 +2421,132 @@ fn discover_external(
     if !request.external {
         return Ok(out);
     }
+    if probe_vcp {
+        let studio_paths: Vec<_> = topology
+            .iter()
+            .filter(|target| {
+                !target.internal
+                    && studio_display_windows::is_studio_path(&target.id)
+                    && access.allows(&format!("ddc:{}", target.id), Kind::External)
+            })
+            .map(|target| target.id.as_str())
+            .collect();
+        out.inventory.warnings.extend(studio_display_windows::audit(
+            topology.iter().map(|target| target.id.as_str()),
+            &studio_paths,
+        ));
+    }
     let (candidates, warnings) = discover_physical(topology, access)?;
     out.inventory.warnings.extend(warnings);
     // Owners remain in candidates until every read joins. Returning out then
     // transfers unique integer-backed ownership to the original worker.
-    let jobs = candidates.values().map(|(_, p)| p.0).collect();
-    let (reads, ()) =
-        parallel_with_local(jobs, |raw| Native::ddc_read(HANDLE(raw as *mut _)), || ());
+    let jobs = candidates
+        .iter()
+        .map(|(id, (_, physical))| {
+            let access = display_setting_for(brightness_preferences, id)
+                .copied()
+                .unwrap_or_default();
+            (physical.0, access)
+        })
+        .collect();
+    let (reads, ()) = parallel_with_local(
+        jobs,
+        |(raw, access)| {
+            let handle = HANDLE(raw as *mut _);
+            let advertisement =
+                (access == BrightnessAccess::Vcp10).then(|| Native::read_vcp_advertisement(handle));
+            let brightness = match &advertisement {
+                Some(Ok(features))
+                    if !features
+                        .iter()
+                        .any(|feature| feature.code == DDC_BRIGHTNESS_CODE) =>
+                {
+                    Err("显示器未声明 DDC/CI VCP 0x10 亮度属性".into())
+                }
+                Some(Err(error)) => Err(error.clone()),
+                _ => ExternalBrightnessRange::sample(handle, access),
+            };
+            // Some displays support these controls even when the high-level
+            // brightness API fails. Diagnostics use the already verified handle.
+            let report = probe_vcp.then(|| match advertisement {
+                Some(result) => result.map(|features| Native::read_vcp_report(handle, features)),
+                None => Native::read_vcp_capabilities(handle),
+            });
+            (brightness, report)
+        },
+        || (),
+    );
     for ((id, (name, physical)), read) in candidates.into_iter().zip(reads) {
-        match read.unwrap_or_else(|_| Err("DDC 扫描线程异常结束".into())) {
-            Ok((min, value, max)) => {
+        let (brightness, report) = match read {
+            Ok(read) => read,
+            Err(_) => {
+                out.inventory
+                    .warnings
+                    .push(format!("{name}：DDC 扫描线程异常结束"));
+                if probe_vcp {
+                    out.vcp_reports
+                        .insert(id, Err("DDC 扫描线程异常结束".into()));
+                }
+                continue;
+            }
+        };
+        if let Some(report) = report {
+            out.vcp_reports.insert(id.clone(), report);
+        }
+        match brightness {
+            Ok((range, value)) => {
                 out.inventory.devices.push(Device {
                     id: id.clone(),
                     name,
                     kind: Kind::External,
-                    min,
+                    access: range.access,
+                    min: range.min,
                     value,
-                    max,
+                    max: range.max,
                 });
-                out.ranges.insert(id.clone(), (min, max));
-                out.physical.insert(id, physical);
+                out.brightness
+                    .insert(id, ExternalBrightnessBinding { physical, range });
             }
             Err(error) => out.inventory.warnings.push(format!("{name}：{error}")),
         }
     }
     Ok(out)
 }
+
+fn rebind_external_brightness(
+    topology: &[Target],
+    access: &DeviceAccess,
+    entries: &[Device],
+) -> Result<(BoundExternal<Physical>, Vec<String>), String> {
+    let (candidates, mut warnings) = discover_physical(topology, access)?;
+    let candidates = candidates
+        .into_iter()
+        .map(|(id, (_, physical))| (id, physical))
+        .collect();
+    let mut bindings = bind_external_baselines(entries, candidates);
+    let checks: Vec<_> = bindings
+        .iter()
+        .filter(|(_, binding)| binding.range.access.is_vcp())
+        .map(|(id, binding)| (id.clone(), (binding.physical.0, binding.range)))
+        .collect();
+    let (readings, ()) = parallel_with_local(
+        checks.iter().map(|(_, check)| *check).collect(),
+        |(raw, range)| range.read(HANDLE(raw as *mut _)),
+        || (),
+    );
+    for ((id, _), reading) in checks.into_iter().zip(readings) {
+        let result = match reading {
+            Ok(result) => result,
+            Err(_) => Err("VCP 亮度验证线程异常结束".into()),
+        };
+        if let Err(error) = result {
+            warnings.push(format!("{id}：{error}"));
+            bindings.remove(&id);
+        }
+    }
+    Ok((bindings, warnings))
+}
+
 type PhysicalCandidates = BTreeMap<String, (String, Physical)>;
 fn discover_physical(
     topology: &[Target],
@@ -1221,7 +2575,10 @@ fn discover_physical(
                 continue;
             }
             let source = from_wide(&info.szDevice);
-            let matching: Vec<_> = topology.iter().filter(|t| t.source == source).collect();
+            let matching: Vec<_> = topology
+                .iter()
+                .filter(|t| t.source.eq_ignore_ascii_case(&source))
+                .collect();
             if matching.len() != 1 {
                 warnings.push(format!("{source}：无法唯一识别物理屏，跳过 DDC"));
                 continue;
@@ -1234,13 +2591,20 @@ fn discover_physical(
                 continue;
             }
             let mut count = 0;
-            if display::GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count).is_err()
-                || count == 0
-            {
+            if display::GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count).is_err() {
+                warnings.push(format!("{source}：{}", os_error("物理屏数量读取失败")));
+                continue;
+            }
+            if count == 0 {
+                warnings.push(format!("{source}：未报告物理屏句柄，跳过 DDC"));
                 continue;
             }
             if count > 64 {
                 warnings.push("物理屏数量异常，已跳过".into());
+                continue;
+            }
+            if count != 1 {
+                warnings.push(format!("{source}：无法唯一识别物理屏，跳过 DDC"));
                 continue;
             }
             let mut monitors = vec![display::PHYSICAL_MONITOR::default(); count as usize];
@@ -1252,10 +2616,6 @@ fn discover_physical(
                 .iter()
                 .map(|m| Physical(m.hPhysicalMonitor.0 as usize))
                 .collect();
-            if count != 1 {
-                warnings.push(format!("{source}：无法唯一识别物理屏，跳过 DDC"));
-                continue;
-            }
             let physical = owned.into_iter().next().ok_or("缺少物理屏句柄")?;
             if candidates
                 .insert(id, (target.name.clone(), physical))
@@ -1268,18 +2628,108 @@ fn discover_physical(
     Ok((candidates, warnings))
 }
 impl Backend for Native {
+    fn configure_brightness(&mut self, cfg: &Config) {
+        let preferences = cfg
+            .display_preferences
+            .iter()
+            .filter(|(_, preference)| preference.brightness_access != BrightnessAccess::Dxva2)
+            .map(|(id, preference)| (id.clone(), preference.brightness_access))
+            .collect();
+        if self.brightness_preferences != preferences {
+            self.brightness_preferences = preferences;
+            self.brightness.clear();
+            self.snapshot = None;
+        }
+    }
     fn scan(&mut self) -> Result<Inventory, String> {
         self.scan_required(ScanRequest::all())
     }
     fn scan_required(&mut self, request: ScanRequest) -> Result<Inventory, String> {
-        self.scan_with_access(request, self.access.clone())
+        self.scan_with_access(request, self.access.clone(), false)
+            .map(|(inventory, _)| inventory)
     }
     fn scan_selected(
         &mut self,
         request: ScanRequest,
         selected: Option<&[String]>,
     ) -> Result<Inventory, String> {
-        self.scan_with_access(request, self.access.selected(selected))
+        self.scan_with_access(request, self.access.selected(selected), false)
+            .map(|(inventory, _)| inventory)
+    }
+    fn sdr_level(&mut self, id: &str) -> Result<Option<u32>, String> {
+        let result = self
+            .bind_sdr(id)
+            .and_then(|bound| bound.read_active_level());
+        if result.is_err() {
+            self.snapshot = None;
+        }
+        result
+    }
+    fn standalone_sdr_level(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<(String, String, Kind, u32)>, String> {
+        if !valid_display_id(path) {
+            return Err("SDR 白级绑定需要完整的显示器身份".into());
+        }
+        if self.test_mode || !self.access.allows(&format!("hdr:{path}"), Kind::Hdr) {
+            return Ok(None);
+        }
+        let Some(bound) = BoundSdr::find(path)? else {
+            return Ok(None);
+        };
+        let level = bound.read_active_level();
+        if level.is_err() {
+            self.snapshot = None;
+        }
+        let Some(raw) = level? else {
+            return Ok(None);
+        };
+        let Target {
+            id, name, internal, ..
+        } = bound.target;
+        let (id, kind) = if internal {
+            let instance = display_wmi_instance(&id).ok_or("内置屏身份无效")?;
+            (format!("wmi:{instance}"), Kind::Internal)
+        } else {
+            (format!("ddc:{id}"), Kind::External)
+        };
+        Ok(Some((id, name, kind, raw)))
+    }
+    fn read_sdr(&mut self, id: &str) -> Result<u32, String> {
+        self.sdr_level(id)?.ok_or_else(|| {
+            self.snapshot = None;
+            SDR_HDR_INACTIVE.into()
+        })
+    }
+    fn write_sdr(
+        &mut self,
+        id: &str,
+        raw: u32,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        let result = self
+            .bind_sdr(id)
+            .and_then(|mut bound| bound.write(raw, current));
+        if result.is_err() {
+            self.snapshot = None;
+        }
+        result
+    }
+    fn apply_sdr(
+        &mut self,
+        changes: &[SdrChange],
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<SdrChangeResult> {
+        self.apply_with_sdr(changes, current, |_| ()).1
+    }
+    fn apply_brightness_batch(
+        &mut self,
+        changes: &[Change],
+        sdr: &[SdrChange],
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> (Vec<ChangeResult>, Vec<SdrChangeResult>) {
+        self.apply_with_sdr(sdr, current, |backend| backend.apply(changes, current))
     }
     fn prepare_restore(
         &mut self,
@@ -1290,7 +2740,12 @@ impl Backend for Native {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        if allow_reuse && !self.test_mode && entries.iter().all(|d| d.kind != Kind::Hdr) {
+        if allow_reuse
+            && !self.test_mode
+            && entries
+                .iter()
+                .all(|d| d.kind != Kind::Hdr && d.access == BrightnessAccess::Dxva2)
+        {
             if let Ok(topology) = targets() {
                 if self.snapshot_covers(entries, &topology_key(&topology)) {
                     self.stats.reused_restores = self.stats.reused_restores.saturating_add(1);
@@ -1315,7 +2770,7 @@ impl Backend for Native {
         let batch_start = Instant::now();
         let acknowledgements = all_written
             .map(|callback| WriteAcknowledgements::new(changes.len(), current, callback));
-        let mut grouped: BTreeMap<&str, Vec<&Change>> = BTreeMap::new();
+        let mut grouped: BTreeMap<String, Vec<&Change>> = BTreeMap::new();
         let mut results = Vec::new();
         let mut authorized = Vec::new();
         for change in changes {
@@ -1334,15 +2789,18 @@ impl Backend for Native {
             .copied()
             .filter(|c| c.device.kind == Kind::External)
         {
-            grouped.entry(&change.device.id).or_default().push(change);
+            grouped
+                .entry(normalized(&change.device.id))
+                .or_default()
+                .push(change);
         }
         let mut jobs = Vec::new();
         for (id, group) in grouped {
-            match (self.physical.get(id), self.ranges.get(id)) {
-                (Some(physical), Some(&(min, max))) if !self.test_mode => {
+            match self.brightness_binding(&id) {
+                Some(binding) if !self.test_mode => {
                     // A group keeps duplicate commands for one physical screen
                     // serial while independent screens can overlap.
-                    jobs.push((physical.0, min, max, group));
+                    jobs.push((binding.physical.0, binding.range, group));
                 }
                 _ => {
                     for change in group {
@@ -1359,25 +2817,33 @@ impl Backend for Native {
                 }
             }
         }
-        let identities: Vec<_> = jobs.iter().map(|(_, _, _, group)| group.clone()).collect();
-        // physical/ranges remain owned by this Native until all scoped threads
-        // join. Local WMI/HDR work cannot clear or replace either map.
+        let identities: Vec<_> = jobs.iter().map(|(_, _, group)| group.clone()).collect();
+        // Bindings remain owned by this Native until all scoped threads join.
+        // Local WMI/HDR work does not replace the external resources.
         let acknowledgements = acknowledgements.as_ref();
         let (external, local) = parallel_with_local(
             jobs,
-            |(raw, min, max, group)| {
+            |(raw, range, group)| {
                 let mut handle = HANDLE(raw as *mut _);
                 group
                     .into_iter()
                     .map(|change| {
+                        if !range.matches_device(&change.device) {
+                            return ChangeResult::completed(
+                                change,
+                                batch_start,
+                                Instant::now(),
+                                Err(format!("{}：亮度接口或量程已变化", change.device.name)),
+                            );
+                        }
                         if let Some(ack) = acknowledgements {
                             confirm_change_after_snapshot_with_ack(
                                 &mut handle,
                                 change,
                                 current,
                                 batch_start,
-                                |handle| Self::ddc_read(*handle).map(|(_, value, _)| value),
-                                |handle, value| ddc_write(*handle, value, min, max),
+                                |handle| range.read(*handle),
+                                |handle, value| range.write(*handle, value),
                                 &|| ack.success(),
                             )
                         } else {
@@ -1386,8 +2852,8 @@ impl Backend for Native {
                                 change,
                                 current,
                                 batch_start,
-                                |handle| Self::ddc_read(*handle).map(|(_, value, _)| value),
-                                |handle, value| ddc_write(*handle, value, min, max),
+                                |handle| range.read(*handle),
+                                |handle, value| range.write(*handle, value),
                             )
                         }
                     })
@@ -1490,15 +2956,15 @@ impl Backend for Native {
         self.ensure_allowed(id, kind)?;
         let result = (|| match kind {
             Kind::External => {
-                Self::ddc_read(self.physical.get(id).ok_or("原外接屏已断开")?.handle())
-                    .map(|(_, v, _)| v)
+                let binding = self.brightness_binding(id).ok_or("原外接屏已断开")?;
+                binding.range.read(binding.physical.handle())
             }
             Kind::Internal => self
                 .wmi
                 .as_mut()
                 .ok_or("WMI 不可用")?
                 .read(id.strip_prefix("wmi:").ok_or("内置屏身份无效")?),
-            Kind::Hdr => hdr_value(self.targets.get(id).ok_or("原 HDR 屏已断开")?)?
+            Kind::Hdr => hdr_value(self.target_binding(id).ok_or("原 HDR 屏已断开")?)?
                 .ok_or("HDR 已不可用".into()),
         })();
         if result.is_err() {
@@ -1661,6 +3127,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             kind,
+            access: BrightnessAccess::Dxva2,
             min: 0,
             value: 72,
             max: 100,
@@ -1668,7 +3135,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_rebind_uses_journal_ranges_and_identity_without_sampling() {
+    fn recovery_binding_uses_saved_interface_range_and_identity() {
         let entries = [
             Device {
                 min: 7,
@@ -1677,31 +3144,56 @@ mod tests {
                 ..device("ddc:TYPE_C", Kind::External)
             },
             Device {
-                min: 2,
+                access: BrightnessAccess::Vcp10,
                 value: 73,
-                max: 120,
+                max: 255,
                 ..device("ddc:hdmi", Kind::External)
             },
             device("wmi:internal", Kind::Internal),
         ];
         let before = entries.iter().map(|d| d.value).collect::<Vec<_>>();
-        // The binding API receives resource identities, never a live brightness
-        // reader. Reordered enumeration cannot change the journal's values.
+        // Reordered enumeration cannot change the journal's range or interface.
         let candidates = BTreeMap::from([
             ("ddc:hdmi".into(), 12usize),
             ("ddc:type_c".into(), 34usize),
             ("ddc:other".into(), 56usize),
         ]);
-        let (physical, ranges) = bind_external_baselines(&entries, candidates);
-        assert_eq!(
-            physical,
-            BTreeMap::from([("ddc:TYPE_C".into(), 34), ("ddc:hdmi".into(), 12)])
-        );
-        assert_eq!(ranges["ddc:TYPE_C"], (7, 93));
-        assert_eq!(ranges["ddc:hdmi"], (2, 120));
+        let bindings = bind_external_baselines(&entries, candidates);
+        assert_eq!(bindings.len(), 2);
+        for (entry, handle) in entries[..2].iter().zip([34, 12]) {
+            assert_eq!(bindings[&entry.id].physical, handle);
+            assert_eq!(
+                bindings[&entry.id].range,
+                ExternalBrightnessRange::from_device(entry)
+            );
+        }
         assert_eq!(entries.iter().map(|d| d.value).collect::<Vec<_>>(), before);
-        let (physical, ranges) = bind_external_baselines::<usize>(&entries, BTreeMap::new());
-        assert!(physical.is_empty() && ranges.is_empty());
+        assert!(bind_external_baselines::<usize>(&entries, BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn low_level_binding_rejects_a_different_interface_or_raw_range() {
+        let vcp = Device {
+            access: BrightnessAccess::Vcp10,
+            max: 255,
+            ..device("ddc:type_c", Kind::External)
+        };
+        let dxva2 = Device {
+            access: BrightnessAccess::Dxva2,
+            ..vcp.clone()
+        };
+        let changed = Device {
+            max: 100,
+            ..vcp.clone()
+        };
+        let saved = ExternalBrightnessRange::from_device(&vcp);
+        assert!(saved.matches_device(&vcp));
+        assert!(!saved.matches_device(&dxva2));
+        assert!(!saved.matches_device(&changed));
+        assert!(saved.verify_live_range(saved).is_ok());
+        assert!(saved
+            .verify_live_range(ExternalBrightnessRange::from_device(&changed))
+            .is_err());
     }
 
     #[test]
@@ -1750,14 +3242,19 @@ mod tests {
             ..target.clone()
         };
         assert!(validate_target_identities(std::slice::from_ref(&target)).is_ok());
-        let error = discover_external(
-            &[target, duplicate],
-            ScanRequest::all(),
-            &DeviceAccess::default(),
-        )
-        .err()
-        .unwrap();
-        assert!(error.contains("重复设备身份"));
+        let topology = [target, duplicate];
+        for probe_vcp in [false, true] {
+            let error = discover_external(
+                &topology,
+                ScanRequest::all(),
+                &DeviceAccess::default(),
+                &BTreeMap::new(),
+                probe_vcp,
+            )
+            .err()
+            .unwrap();
+            assert!(error.contains("重复设备身份"));
+        }
     }
 
     #[test]
@@ -1886,6 +3383,17 @@ mod tests {
             &[device("hdr:type_c", Kind::Hdr)],
             |_| true
         ));
+        let low_level = [Device {
+            access: BrightnessAccess::Vcp10,
+            ..entries[0].clone()
+        }];
+        assert!(!reusable_snapshot(
+            Some(&original),
+            &original,
+            &low_level,
+            |_| true
+        ));
+        assert!(target.same_path(&target));
         for change in 0..6 {
             let mut changed = target.clone();
             match change {
@@ -1896,6 +3404,7 @@ mod tests {
                 4 => changed.target += 1,
                 _ => changed.internal = true,
             }
+            assert!(!target.same_path(&changed));
             let current = topology_key(&[another.clone(), changed]);
             assert!(
                 !reusable_snapshot(Some(&original), &current, &entries, |_| true),
@@ -1926,6 +3435,62 @@ mod tests {
     }
 
     #[test]
+    fn mixed_brightness_keeps_com_on_caller_while_sdr_and_ddc_overlap() {
+        let caller = thread::current().id();
+        let (started_tx, started_rx) = mpsc::channel();
+        let gate = (Mutex::new(false), Condvar::new());
+        let wait_for_local = |lane| {
+            let worker = thread::current().id();
+            assert_ne!(worker, caller);
+            started_tx.send((lane, worker)).unwrap();
+            let (released, _) = gate
+                .1
+                .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(3), |ready| {
+                    !*ready
+                })
+                .unwrap();
+            assert!(*released, "{lane} did not overlap the COM lane");
+        };
+        let change = SdrChange {
+            logical_id: "test display".into(),
+            device_id:
+                r"hdr:\\?\DISPLAY#TEST_ONLY#NEVER_PRESENT#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                    .into(),
+            name: "Test display".into(),
+            before: 2000,
+            value: 2000,
+        };
+        let mut native = Native::restricted_to(vec![change.device_id.clone()]).unwrap();
+        let (ddc, sdr) = native.apply_with_sdr(
+            std::slice::from_ref(&change),
+            &|| {
+                wait_for_local("SDR");
+                // Cancel before DisplayConfig discovery so no display API runs.
+                false
+            },
+            |_| {
+                parallel_with_local(vec!["DDC"], wait_for_local, || {
+                    assert_eq!(thread::current().id(), caller);
+                    let (first, first_worker) =
+                        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let (second, second_worker) =
+                        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let mut lanes = [first, second];
+                    lanes.sort_unstable();
+                    assert_eq!(lanes, ["DDC", "SDR"]);
+                    assert_ne!(first_worker, second_worker);
+                    *gate.0.lock().unwrap() = true;
+                    gate.1.notify_all();
+                })
+                .0
+            },
+        );
+        assert!(ddc[0].is_ok());
+        assert_eq!(sdr[0].device_id, change.device_id);
+        assert!(!sdr[0].confirmed);
+    }
+
+    #[test]
     fn ddc_batches_overlap_local_lane_and_join_even_on_device_failure() {
         let owner = thread::current().id();
         let batch_start = Instant::now();
@@ -1937,6 +3502,7 @@ mod tests {
                 id: format!("fake-{id}"),
                 name: format!("fake-{id}"),
                 kind,
+                access: BrightnessAccess::Dxva2,
                 min: 0,
                 value: 75,
                 max: 100,

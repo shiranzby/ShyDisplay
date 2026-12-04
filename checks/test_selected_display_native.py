@@ -28,7 +28,7 @@ def main():
     data = output / 'data'
     data.mkdir(exist_ok=True)
     assert not any(data.iterdir()), 'Use fresh test data; retain any pending recovery'
-    assert not (Path(os.environ['APPDATA']) / 'ScreenOffGuard/recovery.json').exists()
+    assert not (Path(os.environ['APPDATA']) / 'ShyDisplay/recovery.json').exists()
     target = configure_typec()
     display_id = target.record['device_path'].lower()
     hardware_id = 'ddc:' + display_id

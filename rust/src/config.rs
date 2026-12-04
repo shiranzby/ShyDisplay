@@ -1,3 +1,10 @@
+use crate::{
+    brightness::{BrightnessAction, CalibrationCurve},
+    engine::BrightnessAccess,
+    physical::DdcOffMode,
+    preset::{self, PresetHotkey},
+    vcp::{VcpAdjustment, VcpProperty},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,14 +54,38 @@ pub fn valid_display_id(id: &str) -> bool {
     monitor_identity(id).is_some()
 }
 
+pub fn valid_sdr_display_id(id: &str) -> bool {
+    id.strip_prefix("hdr:").is_some_and(valid_display_id)
+}
+
+fn validate_display_selection(selected: &[String]) -> Result<(), String> {
+    let mut identities = BTreeSet::new();
+    if selected.len() > 256
+        || selected
+            .iter()
+            .any(|id| !valid_display_id(id) || !identities.insert(id.to_ascii_lowercase()))
+    {
+        return Err("请选择有效且不重复的完整显示器身份（最多 256 屏）".into());
+    }
+    Ok(())
+}
+
 /// None preserves the historical all-display behavior. An empty list selects
 /// nothing, including when a previously selected screen has disconnected.
 pub fn display_is_selected(device_id: &str, selected: Option<&[String]>) -> bool {
     let Some(selected) = selected else {
         return true;
     };
+    provider_display_identity(device_id).is_some_and(|identity| {
+        selected
+            .iter()
+            .any(|id| monitor_identity(id).as_ref() == Some(&identity))
+    })
+}
+
+fn provider_display_identity(device_id: &str) -> Option<String> {
     let lower = device_id.to_ascii_lowercase();
-    let identity = if let Some(id) = lower
+    if let Some(id) = lower
         .strip_prefix("ddc:")
         .or_else(|| lower.strip_prefix("hdr:"))
     {
@@ -63,16 +94,87 @@ pub fn display_is_selected(device_id: &str, selected: Option<&[String]>) -> bool
         wmi_display_identity(id)
     } else {
         monitor_identity(&lower)
-    };
-    identity.is_some_and(|identity| {
-        selected
-            .iter()
-            .any(|id| monitor_identity(id).as_ref() == Some(&identity))
-    })
+    }
 }
 
-pub(crate) fn display_wmi_instance(id: &str) -> Option<String> {
+pub fn display_wmi_instance(id: &str) -> Option<String> {
     monitor_identity(id).map(|identity| format!("{identity}_0"))
+}
+
+pub fn brightness_monitor_path(device_id: &str) -> Option<String> {
+    let (provider, identifier) = device_id.split_once(':')?;
+    let path = if provider.eq_ignore_ascii_case("ddc") {
+        identifier.to_owned()
+    } else if provider.eq_ignore_ascii_case("wmi") {
+        let instance = wmi_display_identity(identifier)?.replace('\\', "#");
+        format!(r"\\?\{instance}#{MONITOR_INTERFACE}")
+    } else {
+        return None;
+    };
+    valid_display_id(&path).then_some(path)
+}
+
+/// Provider aliases match only when they carry the same complete monitor path.
+/// Direct equality also supports the existing simulated device IDs.
+pub fn same_brightness_display(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let path = |id: &str| match id.split_once(':') {
+        Some((provider, path)) if provider.eq_ignore_ascii_case("hdr") => {
+            valid_display_id(path).then(|| path.to_owned())
+        }
+        Some(_) => brightness_monitor_path(id),
+        None => valid_display_id(id).then(|| id.to_owned()),
+    };
+    path(a)
+        .zip(path(b))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b))
+}
+
+pub(crate) fn display_setting_for<'a, T>(
+    settings: &'a BTreeMap<String, T>,
+    device_id: &str,
+) -> Option<&'a T> {
+    if settings.is_empty() {
+        return None;
+    }
+    let identity = provider_display_identity(device_id)?;
+    settings
+        .iter()
+        .find_map(|(id, value)| (monitor_identity(id).as_ref() == Some(&identity)).then_some(value))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayPreference {
+    pub name: String,
+    pub order: Option<u16>,
+    pub hide_from_tray: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_auto_reapply: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sdr_as_main_slider: bool,
+    #[serde(skip_serializing_if = "BrightnessAccess::is_standard")]
+    pub brightness_access: BrightnessAccess,
+}
+
+impl DisplayPreference {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim() != self.name
+            || self.name.chars().count() > 64
+            || self.name.chars().any(char::is_control)
+        {
+            return Err("自定义名称最多 64 个字符，可留空使用设备名称".into());
+        }
+        if let Some(code) = self.brightness_access.vcp_code() {
+            BrightnessAccess::from_vcp_code(code)?;
+        }
+        if self.order.is_some_and(|order| !(1..=256).contains(&order)) {
+            return Err("显示顺序须为 1–256 的整数，可留空使用检测顺序".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +193,47 @@ impl Theme {
             Self::System => system_dark,
         }
     }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemTheme {
+    Light,
+    Dark,
+}
+
+impl SystemTheme {
+    pub fn is_dark(self) -> bool {
+        self == Self::Dark
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "浅色模式",
+            Self::Dark => "深色模式",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceStyle {
+    #[default]
+    Classic,
+    Fluent,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayMaterial {
+    #[default]
+    System,
+    Solid,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIconStyle {
+    #[default]
+    Brand,
+    Brightness,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +258,25 @@ pub enum CursorMode {
     Hide,
     Keep,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    System,
+    #[serde(alias = "zh", alias = "zh-CN")]
+    ZhCn,
+    #[serde(alias = "en", alias = "en-US")]
+    EnUs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Preview,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseAction {
@@ -184,6 +346,191 @@ impl Hotkey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcpHotkey {
+    pub key: Hotkey,
+    pub device_id: String,
+    pub property: VcpProperty,
+    pub adjustment: VcpAdjustment,
+}
+
+impl VcpHotkey {
+    fn validate(&self) -> Result<(), String> {
+        self.key.validate()?;
+        if self.key.is_mouse() {
+            return Err("高级属性热键使用键盘组合键或 F1–F24".into());
+        }
+        if self.property == VcpProperty::SdrWhiteLevel {
+            if !valid_sdr_display_id(&self.device_id) {
+                return Err("SDR 白级热键需要完整的 HDR 显示器身份".into());
+            }
+        } else {
+            if !valid_display_id(&self.device_id) {
+                return Err("高级属性热键需要完整的外接显示器身份".into());
+            }
+            if !matches!(self.property, VcpProperty::Contrast | VcpProperty::Volume) {
+                return Err("高级属性热键只支持对比度、显示器音量和 SDR 白级".into());
+            }
+        }
+        self.adjustment.validate()?;
+        if self.property == VcpProperty::SdrWhiteLevel {
+            match self.adjustment {
+                VcpAdjustment::SetRaw(nits) if (80..=480).contains(&nits) && nits % 4 == 0 => {}
+                VcpAdjustment::OffsetRaw(delta)
+                    if delta != 0 && delta.unsigned_abs() <= 400 && delta % 4 == 0 => {}
+                _ => {
+                    return Err("SDR 白级热键值须为 80–480 nit，偏移须为 -400 到 400 nit（步长 4 nit，不能为 0）".into());
+                }
+            }
+        } else if matches!(self.adjustment, VcpAdjustment::OffsetRaw(0)) {
+            return Err("高级属性相对偏移不能为 0".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrightnessShortcut {
+    Set,
+    Increase,
+    Decrease,
+    Cycle,
+}
+impl BrightnessShortcut {
+    pub const ALL: [Self; 4] = [Self::Set, Self::Increase, Self::Decrease, Self::Cycle];
+
+    pub fn command(self, cfg: &BrightnessHotkeys) -> crate::brightness::BrightnessCommand {
+        use crate::brightness::{BrightnessAction, BrightnessCommand};
+        let action = match self {
+            Self::Set => BrightnessAction::SetPercent(cfg.set_percent),
+            Self::Increase => BrightnessAction::OffsetPercent(cfg.step_percent as i32),
+            Self::Decrease => BrightnessAction::OffsetPercent(-(cfg.step_percent as i32)),
+            Self::Cycle => BrightnessAction::CyclePercent(cfg.cycle_percentages.clone()),
+        };
+        BrightnessCommand {
+            device_ids: vec!["@external".into(), "@internal".into()],
+            property: "brightness".into(),
+            action,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrightnessHotkeys {
+    pub keys: [Option<Hotkey>; 4],
+    pub set_percent: u32,
+    pub step_percent: u32,
+    pub cycle_percentages: Vec<u32>,
+    pub cycle_by_trigger: bool,
+    pub selected_displays: Option<Vec<String>>,
+    pub sequences: Vec<BrightnessHotkeySequence>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrightnessHotkeySequence {
+    pub key: Hotkey,
+    pub actions: Vec<BrightnessAction>,
+    pub selected_displays: Option<Vec<String>>,
+}
+
+impl BrightnessHotkeySequence {
+    fn validate(&self) -> Result<(), String> {
+        self.key.validate()?;
+        if self.key.is_mouse() {
+            return Err("组合调光热键当前只支持键盘组合键或 F1–F24".into());
+        }
+        if self.actions.is_empty() || self.actions.len() > 8 {
+            return Err("同一调光热键最多保存 8 个动作".into());
+        }
+        for action in &self.actions {
+            match action {
+                BrightnessAction::SetPercent(value) if *value <= 100 => {}
+                BrightnessAction::OffsetPercent(value) if (-100..=100).contains(value) => {}
+                BrightnessAction::CyclePercent(levels) => {
+                    BrightnessHotkeys::validate_cycle(levels, true)?
+                }
+                _ => return Err("组合调光热键包含不支持的亮度动作".into()),
+            }
+        }
+        if let Some(ids) = &self.selected_displays {
+            validate_display_selection(ids)?;
+        }
+        Ok(())
+    }
+}
+impl Default for BrightnessHotkeys {
+    fn default() -> Self {
+        Self {
+            keys: [None; 4],
+            set_percent: 50,
+            step_percent: 5,
+            cycle_percentages: vec![25, 50, 75, 100],
+            cycle_by_trigger: false,
+            selected_displays: None,
+            sequences: Vec::new(),
+        }
+    }
+}
+impl BrightnessHotkeys {
+    pub fn parse_cycle(input: &str) -> Result<Vec<u32>, String> {
+        input
+            .split([',', '，'])
+            .map(|level| {
+                level
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "请用逗号分隔档位，例如 25, 50, 75, 100".into())
+            })
+            .collect()
+    }
+
+    pub(crate) fn validate_cycle(levels: &[u32], by_trigger: bool) -> Result<(), String> {
+        if levels.is_empty() || levels.iter().any(|level| *level > 100) {
+            return Err("循环亮度至少需要一个 0–100% 的档位".into());
+        }
+        if by_trigger && levels.len() > 64 {
+            return Err("循环亮度档位数量过多（最多 64 个）".into());
+        }
+        if !by_trigger
+            && (!(2..=10).contains(&levels.len())
+                || levels.iter().collect::<BTreeSet<_>>().len() != levels.len())
+        {
+            return Err("请设置 2–10 个不同的亮度档位，每档为 0–100%".into());
+        }
+        Ok(())
+    }
+
+    fn validate(&self, occupied: &mut Vec<Hotkey>) -> Result<(), String> {
+        if self.set_percent > 100 || !(1..=100).contains(&self.step_percent) {
+            return Err("固定亮度须为 0–100%，每次增减须为 1–100 个百分比点".into());
+        }
+        Self::validate_cycle(&self.cycle_percentages, self.cycle_by_trigger)?;
+        for key in self.keys.into_iter().flatten() {
+            key.validate()?;
+            if key.is_mouse() {
+                return Err("调光热键使用键盘组合键或 F1–F24".into());
+            }
+            if occupied.contains(&key) {
+                return Err(format!("调光热键 {} 与现有绑定冲突", key.label()));
+            }
+            occupied.push(key);
+        }
+        if self.sequences.len() > 16 {
+            return Err("组合调光热键最多保存 16 组".into());
+        }
+        for sequence in &self.sequences {
+            sequence.validate()?;
+            if occupied.contains(&sequence.key) {
+                return Err(format!("调光热键 {} 与现有绑定冲突", sequence.key.label()));
+            }
+            occupied.push(sequence.key);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Time {
     pub hour: u8,
@@ -217,27 +564,195 @@ impl Time {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleSettings {
+    pub enabled: bool,
+    pub after_seconds: u32,
+    pub pause_fullscreen: bool,
+    pub pause_media: bool,
+}
+
+impl Default for IdleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            after_seconds: 300,
+            pause_fullscreen: true,
+            pause_media: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UdpServerConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub allow_lan: bool,
+    pub key: String,
+}
+
+impl Default for UdpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 14715,
+            allow_lan: false,
+            key: String::new(),
+        }
+    }
+}
+
+impl UdpServerConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port < 1024 {
+            return Err("UDP 端口须为 1024–65535 的整数".into());
+        }
+        if self.key.len() > 128 || self.key.chars().any(char::is_control) {
+            return Err("UDP 访问密钥最多 128 个可见字符".into());
+        }
+        if self.enabled && self.allow_lan && self.key.trim().is_empty() {
+            return Err("开启局域网访问前请先设置 UDP 访问密钥".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GammaDimConfig {
+    pub enabled: bool,
+    /// Software darkening strength in 0..=85% (keeps a >=15% safety luminance floor).
+    pub dim_percent: u32,
+}
+
+impl GammaDimConfig {
+    pub const MAX_DIM_PERCENT: u32 = 85;
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.dim_percent > Self::MAX_DIM_PERCENT {
+            return Err(format!(
+                "Gamma 软件压暗强度范围为 0–{}%（保留最低 15% 可见度）",
+                Self::MAX_DIM_PERCENT
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientSource {
+    #[default]
+    WindowsAls,
+    YoctoHttp,
+    Simulated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AmbientLightConfig {
+    pub enabled: bool,
+    pub source: AmbientSource,
+    pub poll_interval_secs: u32,
+    pub hysteresis_percent: u32,
+    pub yocto_url: String,
+}
+
+impl Default for AmbientLightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: AmbientSource::WindowsAls,
+            poll_interval_secs: 5,
+            hysteresis_percent: 4,
+            yocto_url: String::new(),
+        }
+    }
+}
+
+impl AmbientLightConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=60).contains(&self.poll_interval_secs) {
+            return Err("环境光采样间隔范围为 1–60 秒".into());
+        }
+        if !(1..=20).contains(&self.hysteresis_percent) {
+            return Err("环境光防抖死区范围为 1–20%".into());
+        }
+        let url = self.yocto_url.trim();
+        if url.len() > 256 || url.chars().any(char::is_control) {
+            return Err("Yocto 接口地址过长或包含非法字符".into());
+        }
+        if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("Yocto 接口地址须以 http:// 或 https:// 开头".into());
+        }
+        if self.enabled && self.source == AmbientSource::YoctoHttp && url.is_empty() {
+            return Err("使用 Yocto 光照传感器时请先填写 VirtualHub 地址".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub schema_version: u32,
+    pub language: Language,
+    pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
+    pub update_channel: UpdateChannel,
+    pub panel_idle_release: bool,
     pub theme: Theme,
+    pub interface_style: InterfaceStyle,
+    pub interface_motion: bool,
+    pub tray_material: TrayMaterial,
+    pub tray_icon: TrayIconStyle,
+    pub tray_inline_controls: bool,
+    pub udp_server: UdpServerConfig,
+    pub gamma_dim: GammaDimConfig,
+    pub ambient_light: AmbientLightConfig,
     pub dim_order: DimOrder,
     pub restore_mode: RestoreMode,
     pub delay_ms: u32,
     pub dim_internal: bool,
     pub dim_external: bool,
+    pub brightness_linked: bool,
+    pub tray_wheel_enabled: bool,
+    pub tray_wheel_reverse: bool,
+    pub tray_wheel_step: u32,
+    pub brightness_osd: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub display_preferences: BTreeMap<String, DisplayPreference>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub brightness_calibration: BTreeMap<String, CalibrationCurve>,
     pub selected_displays: Option<Vec<String>>,
+    pub physical_selected_displays: Option<Vec<String>>,
+    pub physical_ddc_off_mode: DdcOffMode,
     pub cursor_mode: CursorMode,
     pub hdr_off: bool,
     pub close_action: CloseAction,
     pub autostart: bool,
     pub hotkey: Hotkey,
     pub hotkey_double_click: bool,
+    pub physical_hotkey: Option<Hotkey>,
+    pub brightness_hotkeys: BrightnessHotkeys,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vcp_hotkeys: Vec<VcpHotkey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preset_hotkeys: Vec<PresetHotkey>,
+    pub physical_double_click: bool,
     pub desktop_trigger_enabled: bool,
     pub desktop_hotkey: Hotkey,
     pub desktop_double_click: bool,
     pub schedule_enabled: bool,
+    pub automation_rules_enabled: bool,
+    pub automation_interpolation_enabled: bool,
+    pub automation_transition_ms: u32,
+    pub idle: IdleSettings,
+    pub restore_brightness_at_startup: bool,
+    pub restore_brightness_on_resume: bool,
+    pub restore_brightness_on_reconnect: bool,
     pub dark_at: Time,
     pub light_at: Time,
     #[serde(flatten)]
@@ -247,19 +762,46 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            language: Language::System,
+            auto_check_updates: false,
+            auto_install_updates: false,
+            update_channel: UpdateChannel::Stable,
+            panel_idle_release: true,
             theme: Theme::System,
+            interface_style: InterfaceStyle::Classic,
+            interface_motion: true,
+            tray_material: TrayMaterial::System,
+            tray_icon: TrayIconStyle::Brand,
+            tray_inline_controls: false,
+            udp_server: UdpServerConfig::default(),
+            gamma_dim: GammaDimConfig::default(),
+            ambient_light: AmbientLightConfig::default(),
             dim_order: DimOrder::BlackFirst,
             restore_mode: RestoreMode::Ready,
             delay_ms: 140,
             dim_internal: true,
             dim_external: true,
+            brightness_linked: false,
+            tray_wheel_enabled: false,
+            tray_wheel_reverse: false,
+            tray_wheel_step: 5,
+            brightness_osd: true,
+            display_preferences: BTreeMap::new(),
+            brightness_calibration: BTreeMap::new(),
             selected_displays: None,
+            physical_selected_displays: None,
+            physical_ddc_off_mode: DdcOffMode::PowerOff,
             cursor_mode: CursorMode::Auto,
             hdr_off: false,
             close_action: CloseAction::Hide,
             autostart: false,
             hotkey: Hotkey::default(),
             hotkey_double_click: false,
+            physical_hotkey: None,
+            brightness_hotkeys: BrightnessHotkeys::default(),
+            vcp_hotkeys: Vec::new(),
+            preset_hotkeys: Vec::new(),
+            physical_double_click: false,
             desktop_trigger_enabled: false,
             desktop_hotkey: Hotkey {
                 modifiers: 0,
@@ -267,6 +809,13 @@ impl Default for Config {
             },
             desktop_double_click: true,
             schedule_enabled: false,
+            automation_rules_enabled: false,
+            automation_interpolation_enabled: false,
+            automation_transition_ms: 0,
+            idle: IdleSettings::default(),
+            restore_brightness_at_startup: false,
+            restore_brightness_on_resume: false,
+            restore_brightness_on_reconnect: false,
             dark_at: Time {
                 hour: 23,
                 minute: 0,
@@ -277,6 +826,36 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn calibration_for(&self, device_id: &str) -> Option<&CalibrationCurve> {
+        display_setting_for(&self.brightness_calibration, device_id)
+    }
+
+    pub fn display_preference_for(&self, device_id: &str) -> Option<&DisplayPreference> {
+        display_setting_for(&self.display_preferences, device_id)
+    }
+
+    pub fn skips_auto_reapply(&self, device_id: &str) -> bool {
+        self.display_preference_for(device_id)
+            .is_some_and(|preference| preference.skip_auto_reapply)
+    }
+
+    pub fn sdr_as_main_slider_for(&self, device_id: &str) -> bool {
+        self.display_preference_for(device_id)
+            .is_some_and(|preference| preference.sdr_as_main_slider)
+    }
+
+    pub fn brightness_access_for(&self, device_id: &str) -> BrightnessAccess {
+        self.display_preference_for(device_id)
+            .map_or(BrightnessAccess::Dxva2, |preference| {
+                preference.brightness_access
+            })
+    }
+
+    pub fn show_in_tray(&self, device_id: &str) -> bool {
+        self.display_preference_for(device_id)
+            .is_none_or(|preference| !preference.hide_from_tray)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err("配置版本不受支持，原文件已保留".into());
@@ -284,14 +863,44 @@ impl Config {
         if self.delay_ms > 500 {
             return Err("亮屏延迟范围为 0–500 ms".into());
         }
-        if let Some(selected) = &self.selected_displays {
-            let mut identities = BTreeSet::new();
-            if selected.len() > 256
-                || selected
-                    .iter()
-                    .any(|id| !valid_display_id(id) || !identities.insert(id.to_ascii_lowercase()))
-            {
-                return Err("请选择有效且不重复的完整显示器身份（最多 256 屏）".into());
+        if !(1..=100).contains(&self.tray_wheel_step) {
+            return Err("托盘滚轮步长范围为 1–100 个百分比点".into());
+        }
+        if self.automation_transition_ms > 30_000 {
+            return Err("自动调光过渡范围为 0–30000 ms".into());
+        }
+        if !(1..=86_400).contains(&self.idle.after_seconds) {
+            return Err("空闲压暗时间范围为 1–86400 秒".into());
+        }
+        self.udp_server.validate()?;
+        self.gamma_dim.validate()?;
+        self.ambient_light.validate()?;
+        for selected in [
+            &self.selected_displays,
+            &self.physical_selected_displays,
+            &self.brightness_hotkeys.selected_displays,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_display_selection(selected)?;
+        }
+        if !self.brightness_calibration.is_empty() {
+            let ids = self
+                .brightness_calibration
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            validate_display_selection(&ids)?;
+            for curve in self.brightness_calibration.values() {
+                curve.validate()?;
+            }
+        }
+        if !self.display_preferences.is_empty() {
+            let ids = self.display_preferences.keys().cloned().collect::<Vec<_>>();
+            validate_display_selection(&ids)?;
+            for preference in self.display_preferences.values() {
+                preference.validate()?;
             }
         }
         for t in [self.dark_at, self.light_at] {
@@ -307,7 +916,38 @@ impl Config {
         if self.desktop_trigger_enabled && self.hotkey == self.desktop_hotkey {
             return Err("全局与桌面触发热键不能相同，请修改其中一组".into());
         }
-        Ok(())
+        if let Some(key) = self.physical_hotkey {
+            key.validate()?;
+            if key.is_mouse() {
+                return Err("Windows 物理熄屏当前使用键盘组合键或 F1–F24".into());
+            }
+            if key == self.hotkey || (self.desktop_trigger_enabled && key == self.desktop_hotkey) {
+                return Err("物理熄屏按键与模拟熄屏冲突，请选择另一组按键".into());
+            }
+        }
+        let mut occupied = [
+            Some(self.hotkey),
+            self.physical_hotkey,
+            self.desktop_trigger_enabled.then_some(self.desktop_hotkey),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        self.brightness_hotkeys.validate(&mut occupied)?;
+        if self.vcp_hotkeys.len() > 16 {
+            return Err("高级属性热键最多保存 16 组".into());
+        }
+        for binding in &self.vcp_hotkeys {
+            binding.validate()?;
+            if occupied.contains(&binding.key) {
+                return Err(format!(
+                    "高级属性热键 {} 与现有绑定冲突",
+                    binding.key.label()
+                ));
+            }
+            occupied.push(binding.key);
+        }
+        preset::validate_hotkey_bindings(&self.preset_hotkeys, &occupied)
     }
     pub fn decode(text: &str) -> Result<Self, String> {
         let mut value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
@@ -460,6 +1100,66 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brightness_display_identity_matches_only_the_same_full_instance() {
+        const PATH: &str = r"\\?\DISPLAY#ABC#instance#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        const WMI: &str = r"wmi:DISPLAY\ABC\INSTANCE_0";
+        let ddc = format!("DDC:{PATH}");
+        let sdr = format!("HDR:{}", PATH.to_ascii_lowercase());
+        for (a, b) in [
+            (PATH, ddc.as_str()),
+            (ddc.as_str(), WMI),
+            (WMI, sdr.as_str()),
+            (sdr.as_str(), PATH),
+            ("sim-internal", "SIM-INTERNAL"),
+        ] {
+            assert!(same_brightness_display(a, b));
+            assert!(same_brightness_display(b, a));
+        }
+        assert!(!same_brightness_display(&sdr, r"wmi:DISPLAY\ABC\OTHER_0"));
+        assert!(!same_brightness_display(
+            &ddc,
+            r"wmi:DISPLAY\ABC\INSTANCE_1"
+        ));
+        assert!(!same_brightness_display("ddc:DISPLAY2", "hdr:DISPLAY2"));
+        assert!(!same_brightness_display("sim-external", "sim-internal"));
+    }
+
+    #[test]
+    fn calibration_uses_the_full_identity_for_ddc_and_wmi() {
+        let path = r"\\?\DISPLAY#ABC#instance#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let config = Config::decode(
+            &serde_json::json!({
+                "brightness_calibration": {
+                    (path): [{"input": 50, "output": 70}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(config.calibration_for(&format!("ddc:{path}")).is_some());
+        assert!(config
+            .calibration_for(r"wmi:DISPLAY\ABC\INSTANCE_0")
+            .is_some());
+        assert!(config.calibration_for(r"wmi:DISPLAY\ABC\OTHER_0").is_none());
+        assert!(config
+            .calibration_for(r"wmi:DISPLAY\ABC\INSTANCE_1")
+            .is_none());
+        assert!(
+            Config::decode(r#"{"brightness_calibration":{"ABC":[{"input":50,"output":70}]}}"#)
+                .is_err()
+        );
+        let roundtrip = Config::decode(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip.brightness_calibration,
+            config.brightness_calibration
+        );
+        assert!(Config::decode("{}")
+            .unwrap()
+            .brightness_calibration
+            .is_empty());
+    }
     #[test]
     fn independent_trigger_preferences_and_all_mouse_names_persist() {
         let old = Config::decode("{}").unwrap();
@@ -551,6 +1251,22 @@ mod tests {
         .validate()
         .is_err());
     }
+
+    #[test]
+    fn physical_display_selection_is_validated_independently() {
+        let id = r"\\?\DISPLAY#ABC123#instance0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let cfg = Config {
+            selected_displays: None,
+            physical_selected_displays: Some(vec![id.into()]),
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let duplicate = Config {
+            physical_selected_displays: Some(vec![id.into(), id.to_ascii_lowercase()]),
+            ..cfg
+        };
+        assert!(duplicate.validate().is_err());
+    }
     #[test]
     fn retired_silent_preference_does_not_change_autostart_or_survive_save() {
         for autostart in [false, true] {
@@ -582,6 +1298,17 @@ mod tests {
         assert!(!Theme::System.is_dark(false));
         assert!(Theme::System.is_dark(true));
         assert!(Config::decode("{\"theme\":\"invalid\"}").is_err());
+    }
+    #[test]
+    fn tray_icon_defaults_to_brand_and_persists_the_brightness_choice() {
+        let mut config = Config::decode(r#"{"schema_version":1,"extra_preference":42}"#).unwrap();
+        assert_eq!(config.tray_icon, TrayIconStyle::Brand);
+        config.tray_icon = TrayIconStyle::Brightness;
+        let encoded = serde_json::to_value(config).unwrap();
+        assert_eq!(encoded["tray_icon"], "brightness");
+        let decoded = Config::decode(&encoded.to_string()).unwrap();
+        assert_eq!(decoded.tray_icon, TrayIconStyle::Brightness);
+        assert_eq!(decoded.extra["extra_preference"], 42);
     }
     #[test]
     fn migration_keeps_real_preferences() {
@@ -630,5 +1357,216 @@ mod tests {
                 .extra["future_preference"]["name"],
             "原文"
         );
+    }
+
+    #[test]
+    fn brightness_shortcuts_default_empty_and_reject_conflicts_and_invalid_levels() {
+        let mut cfg = Config::decode("{}").unwrap();
+        assert_eq!(cfg.brightness_hotkeys.keys, [None; 4]);
+        cfg.brightness_hotkeys.keys[0] = Some(cfg.hotkey);
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.brightness_hotkeys.keys[0] = Some(Hotkey {
+            modifiers: 2,
+            key: 0x87,
+        });
+        cfg.physical_hotkey = cfg.brightness_hotkeys.keys[0];
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.physical_hotkey = None;
+        cfg.brightness_hotkeys.keys[3] = cfg.brightness_hotkeys.keys[0];
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.brightness_hotkeys.keys[3] = None;
+        cfg.brightness_hotkeys.cycle_percentages =
+            BrightnessHotkeys::parse_cycle("70，0, 35").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            Config::decode(&serde_json::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+        cfg.brightness_hotkeys.cycle_percentages.push(70);
+        assert!(cfg.validate().unwrap_err().contains("档位"));
+    }
+
+    #[test]
+    fn sequence_hotkeys_validate_and_reject_duplicate_bindings() {
+        let mut cfg = Config::default();
+        cfg.brightness_hotkeys
+            .sequences
+            .push(BrightnessHotkeySequence {
+                key: Hotkey {
+                    modifiers: 3,
+                    key: 0x76,
+                },
+                actions: vec![
+                    BrightnessAction::SetPercent(30),
+                    BrightnessAction::OffsetPercent(10),
+                ],
+                selected_displays: None,
+            });
+        cfg.validate().unwrap();
+        cfg.brightness_hotkeys
+            .sequences
+            .push(BrightnessHotkeySequence {
+                key: Hotkey {
+                    modifiers: 3,
+                    key: 0x76,
+                },
+                actions: vec![BrightnessAction::SetPercent(50)],
+                selected_displays: None,
+            });
+        assert!(cfg.validate().is_err());
+    }
+
+    fn vcp_hotkey(key: u32) -> VcpHotkey {
+        VcpHotkey {
+            key: Hotkey { modifiers: 0, key },
+            device_id:
+                r"\\?\DISPLAY#SIM2000#5&test&0&UID4100#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                    .into(),
+            property: VcpProperty::Volume,
+            adjustment: VcpAdjustment::OffsetRaw(-5),
+        }
+    }
+
+    #[test]
+    fn vcp_hotkeys_default_empty_and_serialize_signed_raw_adjustments() {
+        let mut cfg = Config::decode("{}").unwrap();
+        assert!(cfg.vcp_hotkeys.is_empty());
+        assert!(serde_json::to_value(&cfg)
+            .unwrap()
+            .get("vcp_hotkeys")
+            .is_none());
+        cfg.vcp_hotkeys = vec![
+            vcp_hotkey(0x83),
+            VcpHotkey {
+                property: VcpProperty::Contrast,
+                adjustment: VcpAdjustment::SetRaw(255),
+                ..vcp_hotkey(0x84)
+            },
+        ];
+        let encoded = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(encoded["vcp_hotkeys"][0]["adjustment"]["offset_raw"], -5);
+        assert_eq!(encoded["vcp_hotkeys"][1]["adjustment"]["set_raw"], 255);
+        assert_eq!(Config::decode(&encoded.to_string()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn vcp_hotkeys_detect_conflicts_across_all_enabled_bindings() {
+        let mut cfg = Config::default();
+        let binding = vcp_hotkey(0x85);
+        cfg.vcp_hotkeys.push(VcpHotkey {
+            key: cfg.hotkey,
+            ..binding.clone()
+        });
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.vcp_hotkeys[0] = binding.clone();
+
+        cfg.desktop_hotkey = binding.key;
+        assert!(cfg.validate().is_ok());
+        cfg.desktop_trigger_enabled = true;
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.desktop_trigger_enabled = false;
+
+        cfg.physical_hotkey = Some(binding.key);
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.physical_hotkey = None;
+        cfg.brightness_hotkeys.keys[0] = Some(binding.key);
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.brightness_hotkeys.keys[0] = None;
+        cfg.brightness_hotkeys
+            .sequences
+            .push(BrightnessHotkeySequence {
+                key: binding.key,
+                actions: vec![BrightnessAction::SetPercent(25)],
+                selected_displays: None,
+            });
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+        cfg.brightness_hotkeys.sequences.clear();
+
+        cfg.vcp_hotkeys.push(VcpHotkey {
+            property: VcpProperty::Contrast,
+            ..binding
+        });
+        assert!(cfg.validate().unwrap_err().contains("冲突"));
+    }
+
+    #[test]
+    fn vcp_hotkeys_require_a_full_device_id_and_a_bounded_keyboard_action() {
+        let mut cfg = Config::default();
+        let binding = vcp_hotkey(0x85);
+        for disallowed in [
+            VcpHotkey {
+                device_id: format!("ddc:{}", binding.device_id),
+                ..binding.clone()
+            },
+            VcpHotkey {
+                device_id: "DISPLAY3".into(),
+                ..binding.clone()
+            },
+            VcpHotkey {
+                property: VcpProperty::InputSource,
+                ..binding.clone()
+            },
+            VcpHotkey {
+                adjustment: VcpAdjustment::SetRaw(65536),
+                ..binding.clone()
+            },
+            VcpHotkey {
+                adjustment: VcpAdjustment::OffsetRaw(-65536),
+                ..binding
+            },
+            vcp_hotkey(0x05),
+        ] {
+            cfg.vcp_hotkeys = vec![disallowed];
+            assert!(cfg.validate().is_err());
+        }
+
+        cfg.vcp_hotkeys = (0x70..0x80).map(vcp_hotkey).collect();
+        assert!(cfg.validate().is_ok());
+        cfg.vcp_hotkeys.push(vcp_hotkey(0x80));
+        assert!(cfg.validate().unwrap_err().contains("16"));
+    }
+
+    #[test]
+    fn language_and_update_preferences_are_backward_compatible() {
+        let legacy: Config = serde_json::from_str(r#"{"schema_version":1}"#).unwrap();
+        assert_eq!(legacy.language, Language::System);
+        assert_eq!(legacy.update_channel, UpdateChannel::Stable);
+        assert!(!legacy.auto_check_updates);
+        assert!(!legacy.auto_install_updates);
+        assert!(legacy.panel_idle_release);
+
+        let mut cfg = Config {
+            language: Language::EnUs,
+            update_channel: UpdateChannel::Preview,
+            auto_check_updates: true,
+            auto_install_updates: true,
+            panel_idle_release: false,
+            ..Config::default()
+        };
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.language, Language::EnUs);
+        assert_eq!(decoded.update_channel, UpdateChannel::Preview);
+        assert!(decoded.auto_check_updates);
+        assert!(decoded.auto_install_updates);
+        assert!(!decoded.panel_idle_release);
+
+        // SDR white level offset must be non-zero 4-nit step; contrast offset cannot be 0.
+        cfg.vcp_hotkeys = vec![VcpHotkey {
+            key: Hotkey {
+                modifiers: 2,
+                key: 0x70,
+            },
+            device_id: format!("hdr:{}", vcp_hotkey(0x70).device_id),
+            property: VcpProperty::SdrWhiteLevel,
+            adjustment: VcpAdjustment::OffsetRaw(5),
+        }];
+        assert!(cfg.validate().is_err());
+
+        cfg.vcp_hotkeys = vec![VcpHotkey {
+            adjustment: VcpAdjustment::OffsetRaw(0),
+            ..vcp_hotkey(0x71)
+        }];
+        assert!(cfg.validate().is_err());
     }
 }

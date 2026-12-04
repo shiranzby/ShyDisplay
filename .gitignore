@@ -5,6 +5,7 @@
 artifacts/
 
 # Local validation and runtime files
+.local/
 **/__pycache__/
 *.pyc
 *.log

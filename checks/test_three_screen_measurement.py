@@ -43,7 +43,7 @@ def main():
     args=parser.parse_args()
     exe=str(Path(args.exe).resolve());out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=True)
     data=out/'data';data.mkdir(exist_ok=True)
-    assert not (Path(os.environ['APPDATA'])/'ScreenOffGuard/recovery.json').exists(),'Daily hardware operation active'
+    assert not (Path(os.environ['APPDATA'])/'ShyDisplay/recovery.json').exists(),'Daily hardware operation active'
     assert not (data/'recovery.json').exists(),'Restore the previous test first'
     assert not (data/'hardware-measurement.json').exists(),'Use a fresh evidence directory'
     cfg={'schema_version':1,'hotkey':{'modifiers':3,'key':120},'close_action':'exit','autostart':False,

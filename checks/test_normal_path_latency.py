@@ -105,7 +105,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     data = out / 'data'
     data.mkdir(exist_ok=True)
-    assert not (Path(os.environ['APPDATA']) / 'ScreenOffGuard/recovery.json').exists(), \
+    assert not (Path(os.environ['APPDATA']) / 'ShyDisplay/recovery.json').exists(), \
         'Daily hardware operation active'
     assert not any(data.iterdir()), 'Use a fresh evidence directory; restore any previous test first'
     cfg = {'schema_version': 1, 'hotkey': {'modifiers': 3, 'key': 120},

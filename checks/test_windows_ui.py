@@ -13,7 +13,6 @@ import time
 import hashlib
 import traceback
 import uuid
-import winreg
 from PIL import ImageGrab
 
 u = C.WinDLL("user32", use_last_error=True)
@@ -82,7 +81,8 @@ def window_text(hwnd):
     return buf.value
 
 def control(pid,root,ident):
-    return next((h for h,_ in windows(pid,root) if u.GetDlgCtrlID(h)==ident),None)
+    return next((h for h,_ in windows(pid,root)
+                 if u.GetDlgCtrlID(h)==ident and u.IsWindowVisible(h)),None)
 
 def click(hwnd):
     assert hwnd,"Missing control"
@@ -100,12 +100,21 @@ def click(hwnd):
     assert u.SetCursorPos(point.x,point.y), 'Windows rejected local cursor positioning; desktop input is unavailable for this test'
     time.sleep(.05)
     actual=W.POINT();assert u.GetCursorPos(C.byref(actual))
-    assert (actual.x,actual.y)==(point.x,point.y), f'Cursor moved before click: expected {(point.x,point.y)}, actual {(actual.x,actual.y)}'
-    hit=u.WindowFromPoint(point)
+    # Windows can report a one- to three-pixel pointer correction between
+    # SetCursorPos and the next sampled desktop point on a scaled display.
+    # Treat that input jitter separately from an application moving the cursor.
+    assert max(abs(actual.x-point.x),abs(actual.y-point.y))<=3, \
+        f'Cursor moved before click: expected {(point.x,point.y)}, actual {(actual.x,actual.y)}'
+    hit = u.WindowFromPoint(point)
+    if hit != hwnd:
+        u.SetForegroundWindow(root)
+        time.sleep(.12)
+        hit = u.WindowFromPoint(point)
     assert hit==hwnd,f"Click intercepted: expected {hwnd}, hit {hit}"
     send(Input(type=0,mouse=Mouse(dwFlags=2)));time.sleep(.07);send(Input(type=0,mouse=Mouse(dwFlags=4)))
     actual=W.POINT();assert u.GetCursorPos(C.byref(actual))
-    assert (actual.x,actual.y)==(point.x,point.y), f'Desktop pointer changed during click: expected {(point.x,point.y)}, actual {(actual.x,actual.y)}'
+    assert max(abs(actual.x-point.x),abs(actual.y-point.y))<=3, \
+        f'Desktop pointer changed during click: expected {(point.x,point.y)}, actual {(actual.x,actual.y)}'
     time.sleep(.12)
 
 def type_text(hwnd,value):
@@ -194,7 +203,6 @@ class Driver:
     def __init__(self,exe,output,results):
         self.exe=exe;self.output=output;self.data=output/"data";self.results=results;self.process=None
         self.covered=set();self.screens=[];self._last_status={}
-        self.registry_key=None
         self.display=None
     def start(self,*flags):
         from display_target import configure_typec
@@ -203,8 +211,6 @@ class Driver:
         self.process=subprocess.Popen([self.exe,"--ui-test","--data-dir",str(self.data),*flags])
         self.pid=self.process.pid
         self.owner=until(lambda:next((h for h,c in windows(self.pid) if c.startswith("SOGController")),None))
-        cls=next(c for h,c in windows(self.pid) if h==self.owner)
-        self.registry_key='Software\\ScreenOffGuard\\Tests\\'+cls.removeprefix('SOGController')
         until(lambda:self.status().get("pid")==self.pid and self.status().get("ready"))
         self.hwnd=next((h for h,c in windows(self.pid) if c=="SOGRustSettings"),None)
         if self.hwnd and u.IsWindowVisible(self.hwnd):
@@ -219,7 +225,34 @@ class Driver:
         except (OSError,ValueError):pass
         return self._last_status
     def saved(self):return self.status().get("saved",{})
-    def ctl(self,ident):return control(self.pid,self.hwnd,ident)
+    def ctl(self,ident):
+        pages = {
+            2001:"triggers", 2002:"displays", 2003:"displays", 2004:"displays",
+            2011:"settings", 2012:"settings", 2013:"settings",
+            2021:"settings", 2022:"settings", 2031:"settings",
+            2041:"automation", 2042:"automation", 2043:"automation",
+            2051:"settings", 2061:"settings", 2062:"settings", 2071:"settings",
+            2081:"displays", 2082:"displays", 2083:"displays", 2091:"settings",
+            2161:"displays", 2162:"displays", 2163:"displays", 2164:"displays",
+            2171:"automation", 2172:"automation", 2173:"triggers", 2174:"automation",
+            2175:"automation", 2176:"automation", 2177:"automation", 2178:"automation",
+            2181:"settings", 2182:"settings", 2183:"settings", 2184:"settings",
+            2185:"settings", 2186:"settings", 2187:"settings", 2188:"settings",
+            2189:"settings", 2190:"settings", 2191:"settings",
+            2211:"settings", 2212:"settings", 2213:"settings", 2214:"settings",
+            2215:"settings", 2216:"settings", 2217:"settings", 2218:"settings",
+            2219:"settings", 2220:"settings", 2221:"settings", 2222:"settings",
+            2223:"settings", 2224:"settings", 2225:"settings", 2226:"settings",
+            2227:"settings", 2228:"displays",
+        }
+        target = pages.get(ident)
+        if target and self.status().get("page") != target:
+            nav = {"overview":2201, "displays":2202, "triggers":2203,
+                   "automation":2204, "settings":2205}[target]
+            click(control(self.pid,self.hwnd,nav))
+            until(lambda:self.status().get("page") == target)
+            message(self.hwnd,0)
+        return control(self.pid,self.hwnd,ident)
     def tap(self,ident):
         click(self.ctl(ident));self.covered.add(ident);message(self.hwnd,0)
     def wait_saved(self,field,value):
@@ -231,7 +264,8 @@ class Driver:
     def shot(self,name,window=None):
         root=window or self.hwnd
         if root and u.IsWindowVisible(root):
-            if self.display:self.display.assert_contains(tuple(getattr(bounds(root),key) for key in ["left","top","right","bottom"]))
+            if self.display and root == self.hwnd:
+                self.display.assert_contains(tuple(getattr(bounds(root),key) for key in ["left","top","right","bottom"]))
             time.sleep(.14);r=bounds(root)
             path=self.output/f"{name}.png"
             if path.exists():path=self.output/f"{name}-{len(self.screens)+1}.png"
@@ -287,7 +321,7 @@ class Driver:
             for child,cls in windows(None,overflow):
                 if cls!='ToolbarWindow32':continue
                 for title,r in accessible_items(child):
-                    if title.startswith(f'一键熄屏 · 测试 PID {self.pid} ·') and 0<r.right-r.left<100:
+                    if title.startswith(f'ShyDisplay · 测试 PID {self.pid} ·') and 0<r.right-r.left<100:
                         self.shot('tray-overflow-icon',overflow)
                         return r
         raise AssertionError('App icon missing from visible notification overflow')
@@ -324,10 +358,14 @@ def run_cases(d,startup_only):
         for ident,field in [(2002,'dim_external'),(2003,'dim_internal'),(2004,'hdr_off'),(2041,'schedule_enabled'),(2051,'autostart')]:
             old=d.saved()[field];d.tap(ident);d.wait_saved(field,not old);d.shot(f'toggle-{ident}-changed')
             if ident==2051:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER,d.registry_key) as reg:
-                    command=winreg.QueryValueEx(reg,'ScreenOffGuardRust')[0]
-                    assert command.startswith('"'+d.exe+'"') and '--silent' in command and str(d.data) in command,command
+                startup_command=d.data/'autostart-command.txt'
+                assert startup_command.exists()==(not old)
+                if not old:
+                    command=startup_command.read_text(encoding='utf-8')
+                    assert command.startswith('"'+d.exe+'"') and command.endswith('--ui-test --silent') and str(d.data) in command,command
             d.tap(ident);d.wait_saved(field,old)
+            if ident==2051:
+                assert startup_command.exists()==old
     d.case('all_switches_real_click_and_persist',toggles)
     def radios():
         for field,choices in [

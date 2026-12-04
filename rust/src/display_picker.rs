@@ -1,5 +1,5 @@
 //! Themed display selection. Enumeration is supplied by the caller and is read-only.
-use crate::{theme::Palette, win::*};
+use crate::{display_identify::windows_screen_number, theme::Palette, win::*};
 use sog::native::DisplayInfo;
 use std::{
     cell::{Cell, RefCell},
@@ -13,8 +13,8 @@ use windows::{
         Graphics::{Dwm::*, Gdi::*},
         UI::{
             Controls::SetWindowTheme,
-            Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
-            Shell::{DefSubclassProc, SetWindowSubclass},
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -26,11 +26,25 @@ pub const NEXT: i32 = 3003;
 pub const FIRST_DISPLAY: i32 = 3100;
 pub const SAVE: i32 = 1;
 pub const CANCEL: i32 = 2;
+const TITLE_ID: i32 = 3010;
+const DESC_ID: i32 = 3011;
 const SUMMARY: i32 = 3004;
 const PAGE: i32 = 3005;
 const MAX_ROWS: usize = 5;
-// winuser.h static-control alignment; windows-rs gates this behind SystemServices.
+// winuser.h static-control flags; windows-rs gates these behind SystemServices.
 const SS_CENTER: u32 = 1;
+const SS_NOPREFIX: u32 = 0x0080;
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
+const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_COMPOSITED.0);
+
+#[derive(Clone, Copy, Default)]
+pub enum DisplayScope {
+    #[default]
+    Simulated,
+    Physical,
+    BrightnessKeys,
+}
 
 struct Row {
     id: String,
@@ -38,40 +52,54 @@ struct Row {
     checked: bool,
 }
 struct Picker {
+    scope: DisplayScope,
     owner: HWND,
     previous_focus: HWND,
     callback: HWND,
     message: u32,
     activate: bool,
     modal: Cell<bool>,
+    closing: Cell<bool>,
     colors: Palette,
     brush: HBRUSH,
-    body: HFONT,
-    title: HFONT,
-    dpi: u32,
+    body: Cell<HFONT>,
+    title: Cell<HFONT>,
+    dpi: Cell<u32>,
     all: Cell<bool>,
     page: Cell<usize>,
-    page_size: usize,
+    page_size: Cell<usize>,
     rows: RefCell<Vec<Row>>,
     result: RefCell<Option<Option<Vec<String>>>>,
-    handed_off: Rc<Cell<bool>>,
 }
 impl Drop for Picker {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(self.brush);
-            let _ = DeleteObject(self.body);
-            let _ = DeleteObject(self.title);
+            let _ = DeleteObject(self.body.get());
+            let _ = DeleteObject(self.title.get());
         }
     }
 }
 impl Picker {
     fn scale(&self, value: i32) -> i32 {
-        (i64::from(value) * i64::from(self.dpi) / 96) as i32
+        (i64::from(value) * i64::from(self.dpi.get().max(96)) / 96) as i32
     }
 }
-unsafe fn state(h: HWND) -> Option<&'static Picker> {
-    (GetWindowLongPtrW(h, GWLP_USERDATA) as *const Picker).as_ref()
+unsafe fn state(h: HWND) -> Option<Rc<Picker>> {
+    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Picker;
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+}
+
+unsafe fn enable_owner(p: &Picker) -> bool {
+    if p.modal.replace(false) && IsWindow(p.owner).as_bool() {
+        let _ = EnableWindow(p.owner, true);
+        return true;
+    }
+    false
 }
 
 /// None means no saved result; Some(None) means all current and future displays.
@@ -79,7 +107,21 @@ pub unsafe fn selection(h: HWND) -> Option<Option<Vec<String>>> {
     state(h).and_then(|p| p.result.borrow().clone())
 }
 pub unsafe fn close(h: HWND) {
-    if IsWindow(h).as_bool() {
+    if let Some(p) = state(h) {
+        if p.closing.replace(true) {
+            return;
+        }
+        let restore_focus = enable_owner(&p);
+        if IsWindow(h).as_bool() {
+            let _ = DestroyWindow(h);
+        }
+        if p.activate && restore_focus && IsWindowVisible(p.owner).as_bool() {
+            let _ = SetForegroundWindow(p.owner);
+            if IsWindow(p.previous_focus).as_bool() {
+                let _ = SetFocus(p.previous_focus);
+            }
+        }
+    } else if IsWindow(h).as_bool() {
         let _ = DestroyWindow(h);
     }
 }
@@ -91,6 +133,7 @@ pub unsafe fn show(
     message: u32,
     displays: Vec<DisplayInfo>,
     selected: Option<Vec<String>>,
+    scope: DisplayScope,
     colors: Palette,
     activate: bool,
 ) -> Result<HWND, String> {
@@ -98,41 +141,29 @@ pub unsafe fn show(
     register("SOGRustDisplayPicker", Some(proc), HBRUSH::default())?;
     let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(owner).max(96);
     let s = |v: i32| (i64::from(v) * i64::from(dpi) / 96) as i32;
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
     let mut area = if let Some(area) = test_area {
         area
     } else {
-        if !GetMonitorInfoW(
-            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        )
-        .as_bool()
-        {
-            return Err("无法取得显示器工作区".into());
-        }
-        monitor.rcWork
+        window_work_area(owner)?
     };
     let work = area;
     if test_area.is_none() && IsWindowVisible(owner).as_bool() {
         let _ = GetWindowRect(owner, &mut area);
     }
-    let width = s(600).min(work.right - work.left - s(24));
     let disconnected = selected.as_ref().map_or(0, |ids| {
         ids.iter()
             .filter(|id| !displays.iter().any(|d| d.id.eq_ignore_ascii_case(id)))
             .count()
     });
     let row_count = (displays.len() + disconnected).clamp(1, MAX_ROWS);
-    let height = s(330 + 46 * row_count as i32).min(work.bottom - work.top - s(24));
-    if width < s(390) || height < s(390) {
-        return Err("屏幕工作区过小，无法显示选屏窗口".into());
-    }
-    let x = (area.left + (area.right - area.left - width) / 2).clamp(work.left, work.right - width);
-    let y =
-        (area.top + (area.bottom - area.top - height) / 2).clamp(work.top, work.bottom - height);
+    let preferred = (s(576), s(300 + 46 * row_count as i32));
+    let minimum = (s(390), s(346));
+    let (width, height) = fit_window_size(preferred, minimum, work, STYLE, EX_STYLE, dpi)
+        .ok_or("屏幕工作区过小，无法显示选屏窗口")?;
+    let x = (area.left + (area.right - area.left - width) / 2)
+        .clamp(work.left, (work.right - width).max(work.left));
+    let y = (area.top + (area.bottom - area.top - height) / 2)
+        .clamp(work.top, (work.bottom - height).max(work.top));
     let mut rows = Vec::<Row>::new();
     for display in displays {
         if rows
@@ -148,11 +179,8 @@ pub unsafe fn show(
             id: display.id,
             label: format!(
                 "屏幕 {} · {} · {}",
-                display
-                    .source
-                    .rsplit("DISPLAY")
-                    .next()
-                    .unwrap_or(&display.source),
+                windows_screen_number(&display.source)
+                    .map_or_else(|| display.source.clone(), |number| number.to_string()),
                 if display.name.is_empty() {
                     "未命名显示器"
                 } else {
@@ -178,35 +206,31 @@ pub unsafe fn show(
             }
         }
     }
-    // The non-client frame consumes up to 48 DIP. Always reserve the controls
-    // above/below the paged list before choosing its number of rows.
-    let page_size = (((height - s(320)) / s(46)).max(1) as usize).min(MAX_ROWS);
-    let handed_off = Rc::new(Cell::new(false));
-    let data = Box::new(Picker {
+    let picker = Rc::new(Picker {
+        scope,
         owner,
         previous_focus: GetFocus(),
         callback,
         message,
         activate,
         modal: Cell::new(false),
+        closing: Cell::new(false),
         colors,
         brush: CreateSolidBrush(colors.bg),
-        body: font(s(15), 400),
-        title: font(s(20), 600),
-        dpi,
+        body: Cell::new(font(s(15), 400)),
+        title: Cell::new(font(s(20), 600)),
+        dpi: Cell::new(dpi),
         all: Cell::new(selected.is_none()),
         page: Cell::new(0),
-        page_size,
+        page_size: Cell::new(row_count),
         rows: RefCell::new(rows),
         result: RefCell::new(None),
-        handed_off: handed_off.clone(),
     });
-    let raw = Box::into_raw(data);
-    let created = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_COMPOSITED,
+    let h = CreateWindowExW(
+        EX_STYLE,
         w!("SOGRustDisplayPicker"),
         w!("选择控制的屏幕"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        STYLE,
         x,
         y,
         width,
@@ -214,18 +238,17 @@ pub unsafe fn show(
         owner,
         None,
         instance(),
-        Some(raw.cast()),
-    );
-    let h = match created {
-        Ok(h) => h,
-        Err(error) => {
-            if !handed_off.get() {
-                drop(Box::from_raw(raw));
-            }
-            return Err(error.to_string());
-        }
-    };
-    let p = state(h).ok_or("选屏窗口初始化失败")?;
+        Some(std::ptr::from_ref(&picker).cast()),
+    )
+    .map_err(|error| error.to_string())?;
+    let actual_dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96);
+    if actual_dpi != dpi {
+        picker.dpi.set(actual_dpi);
+        let old_body = picker.body.replace(font(picker.scale(15), 400));
+        let old_title = picker.title.replace(font(picker.scale(20), 600));
+        let _ = DeleteObject(old_body);
+        let _ = DeleteObject(old_title);
+    }
     let dark = BOOL::from(colors.dark);
     let _ = DwmSetWindowAttribute(
         h,
@@ -237,8 +260,7 @@ pub unsafe fn show(
         close(h);
         return Err(error);
     }
-    p.modal
-        .set(windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner).as_bool());
+    picker.modal.set(IsWindowEnabled(owner).as_bool());
     let _ = EnableWindow(owner, false);
     let _ = ShowWindow(h, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
     if activate {
@@ -274,7 +296,12 @@ unsafe fn add(
         None,
     )
     .map_err(|error| error.to_string())?;
-    SendMessageW(child, WM_SETFONT, WPARAM(p.body.0 as usize), LPARAM(0));
+    SendMessageW(
+        child,
+        WM_SETFONT,
+        WPARAM(p.body.get().0 as usize),
+        LPARAM(0),
+    );
     if [ALL, PREVIOUS, NEXT, SAVE, CANCEL].contains(&id) || id >= FIRST_DISPLAY {
         let _ = SetWindowTheme(
             child,
@@ -291,87 +318,124 @@ unsafe fn add(
     }
     Ok(child)
 }
-unsafe fn children(h: HWND) -> Result<(), String> {
-    let p = state(h).ok_or("选屏窗口状态缺失")?;
+
+unsafe fn layout_children(h: HWND, p: &Picker) {
     let s = |v| p.scale(v);
     let mut client = RECT::default();
-    GetClientRect(h, &mut client).map_err(|error| error.to_string())?;
+    if GetClientRect(h, &mut client).is_err() {
+        return;
+    }
     let width = client.right;
-    let title = add(
-        h,
-        3010,
-        "选择熄屏范围",
-        w!("STATIC"),
-        0,
-        rect(s(24), s(18), width - s(48), s(32)),
-    )?;
-    SendMessageW(title, WM_SETFONT, WPARAM(p.title.0 as usize), LPARAM(0));
-    add(
-        h,
-        3011,
-        "仅控制选中的屏幕；亮屏时恢复原亮度。",
-        w!("STATIC"),
-        0,
-        rect(s(24), s(56), width - s(48), s(46)),
-    )?;
+    let page_size = (((client.bottom - s(296)) / s(46)).max(1) as usize).min(MAX_ROWS);
+    p.page_size.set(page_size);
+    let inner_w = (width - s(48)).max(s(120));
+    let mv = |id: i32, r: RECT| {
+        if let Ok(control) = GetDlgItem(h, id) {
+            let _ = MoveWindow(
+                control,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                true,
+            );
+        }
+    };
+    mv(TITLE_ID, rect(s(24), s(18), inner_w, s(32)));
+    mv(DESC_ID, rect(s(24), s(56), inner_w, s(46)));
+    mv(ALL, rect(s(24), s(104), inner_w, s(40)));
+    for row in 0..MAX_ROWS {
+        mv(
+            FIRST_DISPLAY + row as i32,
+            rect(s(24), s(152) + s(46) * row as i32, inner_w, s(42)),
+        );
+    }
+    let nav_y = s(154) + s(46) * page_size as i32;
+    mv(PREVIOUS, rect(s(24), nav_y, s(88), s(36)));
+    mv(
+        PAGE,
+        rect(s(120), nav_y + s(7), (width - s(240)).max(s(60)), s(24)),
+    );
+    mv(NEXT, rect(width - s(112), nav_y, s(88), s(36)));
+    mv(SUMMARY, rect(s(24), client.bottom - s(94), inner_w, s(32)));
+    mv(
+        CANCEL,
+        rect(width - s(232), client.bottom - s(52), s(96), s(36)),
+    );
+    mv(
+        SAVE,
+        rect(width - s(120), client.bottom - s(52), s(96), s(36)),
+    );
+}
+
+unsafe fn children(h: HWND) -> Result<(), String> {
+    let p = state(h).ok_or("选屏窗口状态缺失")?;
+    let (title_text, description) = match p.scope {
+        DisplayScope::Simulated => (
+            "选择模拟熄屏范围",
+            "模拟熄屏仅控制所选屏幕，恢复时写回原亮度。",
+        ),
+        DisplayScope::Physical => (
+            "选择物理熄屏范围",
+            "此范围供 DDC/CI 路径使用。Windows 系统休眠作用于全部屏幕。",
+        ),
+        DisplayScope::BrightnessKeys => (
+            "选择调光快捷键范围",
+            "固定亮度、增减亮度与循环快捷键均控制所选屏幕。",
+        ),
+    };
+    let empty = rect(0, 0, 10, 10);
+    let title = add(h, TITLE_ID, title_text, w!("STATIC"), SS_NOPREFIX, empty)?;
+    SendMessageW(
+        title,
+        WM_SETFONT,
+        WPARAM(p.title.get().0 as usize),
+        LPARAM(0),
+    );
+    add(h, DESC_ID, description, w!("STATIC"), SS_NOPREFIX, empty)?;
     add(
         h,
         ALL,
         "全部屏幕（包含以后连接的屏幕）",
         w!("BUTTON"),
         WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-        rect(s(24), s(104), width - s(48), s(40)),
+        empty,
     )?;
-    for row in 0..p.page_size {
+    for row in 0..MAX_ROWS {
         add(
             h,
             FIRST_DISPLAY + row as i32,
             "",
             w!("BUTTON"),
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            rect(s(24), s(152) + s(46) * row as i32, width - s(48), s(42)),
+            empty,
         )?;
     }
-    let nav_y = s(154) + s(46) * p.page_size as i32;
     add(
         h,
         PREVIOUS,
         "上一页",
         w!("BUTTON"),
         WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-        rect(s(24), nav_y, s(88), s(36)),
+        empty,
     )?;
-    add(
-        h,
-        PAGE,
-        "",
-        w!("STATIC"),
-        SS_CENTER,
-        rect(s(120), nav_y + s(7), width - s(240), s(24)),
-    )?;
+    add(h, PAGE, "", w!("STATIC"), SS_CENTER | SS_NOPREFIX, empty)?;
     add(
         h,
         NEXT,
         "下一页",
         w!("BUTTON"),
         WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-        rect(width - s(112), nav_y, s(88), s(36)),
+        empty,
     )?;
-    add(
-        h,
-        SUMMARY,
-        "",
-        w!("STATIC"),
-        0,
-        rect(s(24), client.bottom - s(94), width - s(48), s(32)),
-    )?;
+    add(h, SUMMARY, "", w!("STATIC"), SS_NOPREFIX, empty)?;
     add(
         h,
         CANCEL,
         "取消",
         w!("BUTTON"),
         WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-        rect(width - s(232), client.bottom - s(52), s(96), s(36)),
+        empty,
     )?;
     add(
         h,
@@ -379,8 +443,9 @@ unsafe fn children(h: HWND) -> Result<(), String> {
         "保存",
         w!("BUTTON"),
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
-        rect(width - s(120), client.bottom - s(52), s(96), s(36)),
+        empty,
     )?;
+    layout_children(h, &p);
     refresh(h);
     Ok(())
 }
@@ -389,28 +454,28 @@ unsafe fn refresh(h: HWND) {
         return;
     };
     let all = p.all.get();
-    let page = p.page.get();
-    let (labels, count, selected) = {
+    let page_size = p.page_size.get().max(1);
+    let count = p.rows.borrow().len();
+    let pages = count.div_ceil(page_size).max(1);
+    let page = p.page.get().min(pages - 1);
+    p.page.set(page);
+    let (labels, selected) = {
         let rows = p.rows.borrow();
         let labels = rows
             .iter()
-            .skip(page * p.page_size)
-            .take(p.page_size)
+            .skip(page * page_size)
+            .take(page_size)
             .map(|row| (row.label.clone(), row.checked))
             .collect::<Vec<_>>();
-        (
-            labels,
-            rows.len(),
-            rows.iter().filter(|row| row.checked).count(),
-        )
+        (labels, rows.iter().filter(|row| row.checked).count())
     };
     if let Ok(control) = GetDlgItem(h, ALL) {
         SendMessageW(control, BM_SETCHECK, WPARAM(usize::from(all)), LPARAM(0));
         let _ = InvalidateRect(control, None, false);
     }
-    for index in 0..p.page_size {
+    for index in 0..MAX_ROWS {
         if let Ok(control) = GetDlgItem(h, FIRST_DISPLAY + index as i32) {
-            let visible = index < labels.len();
+            let visible = index < page_size && index < labels.len();
             if let Some((caption, checked)) = labels.get(index) {
                 set_text(control, caption);
                 SendMessageW(
@@ -420,12 +485,11 @@ unsafe fn refresh(h: HWND) {
                     LPARAM(0),
                 );
             }
-            let _ = EnableWindow(control, !all);
+            let _ = EnableWindow(control, !all && visible);
             let _ = ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
             let _ = InvalidateRect(control, None, false);
         }
     }
-    let pages = count.div_ceil(p.page_size).max(1);
     for (id, enabled) in [(PREVIOUS, page > 0), (NEXT, page + 1 < pages)] {
         if let Ok(control) = GetDlgItem(h, id) {
             let _ = EnableWindow(control, enabled);
@@ -456,16 +520,61 @@ unsafe fn refresh(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_NCCREATE {
         let create = &*(l.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(h, GWLP_USERDATA, create.lpCreateParams as isize);
-        if let Some(p) = state(h) {
-            p.handed_off.set(true);
-        }
+        let picker = &*create.lpCreateParams.cast::<Rc<Picker>>();
+        SetWindowLongPtrW(h, GWLP_USERDATA, Rc::into_raw(Rc::clone(picker)) as isize);
         return LRESULT(1);
+    }
+    if m == WM_NCDESTROY {
+        let ptr = SetWindowLongPtrW(h, GWLP_USERDATA, 0) as *const Picker;
+        if !ptr.is_null() {
+            let p = Rc::from_raw(ptr);
+            p.closing.set(true);
+            let _ = enable_owner(&p);
+            let _ = PostMessageW(p.callback, p.message, WPARAM(1), LPARAM(h.0 as isize));
+        }
+        return DefWindowProcW(h, m, wparam, l);
     }
     let Some(p) = state(h) else {
         return DefWindowProcW(h, m, wparam, l);
     };
     match m {
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xffff) as u32).max(96);
+            p.dpi.set(new_dpi);
+            let new_body = font(p.scale(15), 400);
+            let new_title = font(p.scale(20), 600);
+            let old_body = p.body.replace(new_body);
+            let old_title = p.title.replace(new_title);
+            if let Ok(control) = GetDlgItem(h, TITLE_ID) {
+                SendMessageW(control, WM_SETFONT, WPARAM(new_title.0 as usize), LPARAM(0));
+            }
+            for id in [DESC_ID, ALL, PREVIOUS, PAGE, NEXT, SUMMARY, CANCEL, SAVE]
+                .into_iter()
+                .chain((0..MAX_ROWS).map(|row| FIRST_DISPLAY + row as i32))
+            {
+                if let Ok(control) = GetDlgItem(h, id) {
+                    SendMessageW(control, WM_SETFONT, WPARAM(new_body.0 as usize), LPARAM(0));
+                }
+            }
+            let _ = DeleteObject(old_body);
+            let _ = DeleteObject(old_title);
+            if l.0 != 0 {
+                let suggested = *(l.0 as *const RECT);
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            layout_children(h, &p);
+            refresh(h);
+            let _ = RedrawWindow(h, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -484,6 +593,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
+            let page_size = p.page_size.get().max(1);
             if id == CANCEL {
                 close(h);
             } else if id == ALL {
@@ -492,8 +602,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
                         .set(SendMessageW(control, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0);
                 }
                 refresh(h);
-            } else if (FIRST_DISPLAY..FIRST_DISPLAY + p.page_size as i32).contains(&id) {
-                let index = p.page.get() * p.page_size + (id - FIRST_DISPLAY) as usize;
+            } else if (FIRST_DISPLAY..FIRST_DISPLAY + page_size as i32).contains(&id) {
+                let index = p.page.get() * page_size + (id - FIRST_DISPLAY) as usize;
                 if let Ok(control) = GetDlgItem(h, id) {
                     let checked = SendMessageW(control, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0;
                     if let Some(row) = p.rows.borrow_mut().get_mut(index) {
@@ -502,7 +612,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
                 }
                 refresh(h);
             } else if id == PREVIOUS || id == NEXT {
-                let pages = p.rows.borrow().len().div_ceil(p.page_size).max(1);
+                let pages = p.rows.borrow().len().div_ceil(page_size).max(1);
                 p.page.set(if id == PREVIOUS {
                     p.page.get().saturating_sub(1)
                 } else {
@@ -536,26 +646,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
             close(h);
             LRESULT(0)
         }
-        WM_NCDESTROY => {
-            let owner = p.owner;
-            let callback = p.callback;
-            let message = p.message;
-            let activate = p.activate;
-            let previous_focus = p.previous_focus;
-            if p.modal.get() {
-                let _ = EnableWindow(owner, true);
-            }
-            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-            drop(Box::from_raw(p as *const Picker as *mut Picker));
-            let _ = PostMessageW(callback, message, WPARAM(1), LPARAM(h.0 as isize));
-            if activate && IsWindowVisible(owner).as_bool() {
-                let _ = SetForegroundWindow(owner);
-                if IsWindow(previous_focus).as_bool() {
-                    let _ = SetFocus(previous_focus);
-                }
-            }
-            DefWindowProcW(h, m, wparam, l)
-        }
         _ => DefWindowProcW(h, m, wparam, l),
     }
 }
@@ -565,9 +655,13 @@ unsafe extern "system" fn control_proc(
     m: u32,
     wparam: WPARAM,
     l: LPARAM,
-    _id: usize,
+    subclass_id: usize,
     root: usize,
 ) -> LRESULT {
+    if m == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(h, Some(control_proc), subclass_id);
+        return DefSubclassProc(h, m, wparam, l);
+    }
     if m == WM_PAINT {
         if let Some(p) = state(HWND(root as *mut _)) {
             let mut ps = PAINTSTRUCT::default();
@@ -576,12 +670,14 @@ unsafe extern "system" fn control_proc(
             let _ = GetClientRect(h, &mut r);
             FillRect(dc, &r, p.brush);
             let id = GetDlgCtrlID(h);
-            let enabled = windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool();
+            let enabled = IsWindowEnabled(h).as_bool();
+            let focused = GetFocus() == h;
             let ink = if enabled {
                 p.colors.ink
             } else {
                 p.colors.disabled
             };
+            let body_font = p.body.get();
             if id == ALL || id >= FIRST_DISPLAY {
                 let checked = SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0;
                 let edge = p.scale(20);
@@ -589,13 +685,17 @@ unsafe extern "system" fn control_proc(
                 let _ = crate::antialias::shape(
                     dc,
                     square,
-                    4.0,
+                    4.0 * p.dpi.get() as f32 / 96.0,
                     Some(if checked {
                         p.colors.primary
                     } else {
                         p.colors.surface
                     }),
-                    Some(p.colors.border),
+                    Some(if focused {
+                        p.colors.accent
+                    } else {
+                        p.colors.border
+                    }),
                     false,
                 );
                 if checked {
@@ -603,20 +703,27 @@ unsafe extern "system" fn control_proc(
                         dc,
                         square,
                         "✓",
-                        p.body,
-                        COLORREF(0xffffff),
+                        body_font,
+                        p.colors.primary_ink,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
-                r.left += p.scale(34);
+                let mut text_rect = r;
+                text_rect.left += p.scale(34);
                 label(
                     dc,
-                    r,
+                    text_rect,
                     &text(h),
-                    p.body,
+                    body_font,
                     ink,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
+                if focused {
+                    let inset = p.scale(2);
+                    let mut focus_rect = r;
+                    let _ = InflateRect(&mut focus_rect, -inset, -inset);
+                    let _ = DrawFocusRect(dc, &focus_rect);
+                }
             } else {
                 let pressed = SendMessageW(h, BM_GETSTATE, WPARAM(0), LPARAM(0)).0 & 4 != 0;
                 let primary = id == SAVE;
@@ -633,20 +740,36 @@ unsafe extern "system" fn control_proc(
                 } else {
                     p.colors.surface
                 };
-                let _ =
-                    crate::antialias::shape(dc, r, 6.0, Some(fill), Some(p.colors.border), false);
+                let _ = crate::antialias::shape(
+                    dc,
+                    r,
+                    6.0 * p.dpi.get() as f32 / 96.0,
+                    Some(fill),
+                    Some(if focused {
+                        p.colors.accent
+                    } else {
+                        p.colors.border
+                    }),
+                    false,
+                );
                 label(
                     dc,
                     r,
                     &text(h),
-                    p.body,
+                    body_font,
                     if primary && enabled {
-                        COLORREF(0xffffff)
+                        p.colors.primary_ink
                     } else {
                         ink
                     },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
+                if focused {
+                    let inset = p.scale(4);
+                    let mut focus_rect = r;
+                    let _ = InflateRect(&mut focus_rect, -inset, -inset);
+                    let _ = DrawFocusRect(dc, &focus_rect);
+                }
             }
             let _ = EndPaint(h, &ps);
             return LRESULT(0);

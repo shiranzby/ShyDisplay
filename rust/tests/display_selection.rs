@@ -102,6 +102,7 @@ impl Simulated {
                     name: id.clone(),
                     id,
                     kind,
+                    access: Default::default(),
                     min: 0,
                     value,
                     max: 100,

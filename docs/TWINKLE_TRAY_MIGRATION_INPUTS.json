@@ -1,0 +1,87 @@
+{
+  "twinkle_tray_commit": "0ffa0ac5aa5af31affee69dd18796d6897646a07",
+  "rust_anything_commit": "0b0a87bffb3768088944b74945dc8c01a583361e",
+  "upstream_git_blobs_sha256": {
+    "src/electron.js": "50bb9135bcf25510434addce23be7418c4cc4c030e94412a6dc60bb76ae6d58a",
+    "src/Utils.js": "6c5e7698bb48cdb4a2e10eda860d594e2e204e8cde393954520d544de1452d97"
+  },
+  "notice": {
+    "path": "licenses/TwinkleTray-MIT.txt",
+    "sha256": "4E047C2750A20F6F4EF420A25AF86022F5E2096228A08E3F93BEDBF3DA67EFB4"
+  },
+  "units": [
+    {
+      "unit": "twinkle-brightness-device-route-rs",
+      "cases": 120,
+      "cases_sha256": "4A3F091FF932BB3FAB9504988D1DBB2BBEB950FA063C73611288B4D49DD32718",
+      "port_sha256": "1D9C084E380519BD5689D93D3D0FEF1F424A6D414E9EA4386CA3AC5EAE5EF998",
+      "fixture": "rust/twinkle-brightness-device-route-rs/cases.jsonl",
+      "port": "rust/twinkle-brightness-device-route-rs/src/port.rs",
+      "gate": "rust/research/device-route-gate.json",
+      "gate_sha256": "C63DBB2AE4DE87EC4F9B0974FD15DC9D1CBDF0A42F82D2C0B062284CF2393687"
+    },
+    {
+      "unit": "twinkle-brightness-linked-rs",
+      "cases": 125,
+      "cases_sha256": "56D3A07CA78F4988D4D2840EC2216D8A77AF34053C135701E7A5A5336EC92DE4",
+      "port_sha256": "C48A8CF916D278109D2645ED6358C828B1F6C3B673A58C741945DAFFC50BB763",
+      "fixture": "rust/twinkle-brightness-linked-rs/cases.jsonl",
+      "port": "rust/twinkle-brightness-linked-rs/src/port.rs",
+      "gate": "rust/research/linked-gate.json",
+      "gate_sha256": "DC2D2019B5BE477D99D04C50BA36433336C4F36ECEEA8CEF260EA6C72AD0AD69"
+    },
+    {
+      "unit": "twinkle-brightness-throttle-rs",
+      "cases": 157,
+      "cases_sha256": "5C9DAD4BFE6ADD2E0596B19667B4D62E8D51680845D19A3D4BB0DDE9B6E49B91",
+      "port_sha256": "80347BDD1874CAA320E3C650C1DC1A0FCAE6B4060A0A588B79A5D3B0A5809741",
+      "fixture": "rust/twinkle-brightness-throttle-rs/cases.jsonl",
+      "port": "rust/twinkle-brightness-throttle-rs/src/port.rs",
+      "gate": "rust/research/throttle-gate.json",
+      "gate_sha256": "ADA2EEACE123B1F866C2EBB4FEB5A8C1CDEB3FEF8911FCB1D6D9934F6DA0D6FD"
+    },
+    {
+      "unit": "twinkle-calibration-rs",
+      "cases": 910,
+      "cases_sha256": "133968F54B70BD7EBF2398B12AF9D0495FDDD3D10C86E82987CE3B995B0B80D1",
+      "port_sha256": "327CEAFCB2C1306F72614DBBD120A8640C6F239ED511877DFC6352C81DFAF6F0",
+      "fixture": "rust/twinkle-calibration-rs/cases.jsonl",
+      "port": "rust/twinkle-calibration-rs/src/port.rs",
+      "gate": "rust/research/calibration-gate.json",
+      "gate_sha256": "A8680DBCE99B879328A4D18FAAA9D612982272A3E59D4308E106957B8B14EE8E"
+    },
+    {
+      "unit": "twinkle-cli-args-rs",
+      "cases": 443,
+      "cases_sha256": "E8CC761DEF2DD5DE479FC60FF4079B424FFAE936BB15CFDDF98A873246729F72",
+      "port_sha256": "D99242F37D3D7345891E05F5BB4D4819EC5D2320C7320629CB31F3C4A4A8CAF8",
+      "fixture": "rust/twinkle-cli-args-rs/cases.jsonl",
+      "port": "rust/twinkle-cli-args-rs/src/port.rs",
+      "gate": "rust/research/cli-args-gate.json",
+      "gate_sha256": "E543EBDBCE2BFF1536A8858AD32F836C36951BED61A1A86E76ED33D1FCC58F54"
+    },
+    {
+      "unit": "twinkle-ddc-capabilities-rs",
+      "cases": 296,
+      "cases_sha256": "8265F9C60AEFC960AB2CA5BC56CE4F175E8C8EC76A128C9001FF88FEDA3D7FA5",
+      "port_sha256": "451C579DB29A5F1B58C8F27E365CDA863888AEAFD3B5BA78901CA7E22AE56FCD",
+      "fixture": "rust/twinkle-ddc-capabilities-rs/cases.jsonl",
+      "port": "rust/twinkle-ddc-capabilities-rs/src/port.rs",
+      "gate": "rust/research/ddc-capabilities-gate.json",
+      "gate_sha256": "CF45F0F60C07DC7F090DF2C1D05CBD31F9EC421DC753FBC626CCA9058BA2772C"
+    },
+    {
+      "unit": "twinkle-settings-rs",
+      "cases": 242,
+      "cases_sha256": "B3169362B639E422A727FE6DB085E8410E3A3AFA77952C2C1A5E4CB5F020843B",
+      "port_sha256": "FEC02D63266F9B8F682CA4684DC04EEFA68CFB1C2362BF6D5A2C868FFAD1A856",
+      "fixture": "rust/twinkle-settings-rs/cases.jsonl",
+      "port": "rust/twinkle-settings-rs/src/port.rs",
+      "gate": "rust/research/settings-gate.json",
+      "gate_sha256": "F2483EFA9143C91869EA8027672E4399A391E491454AF66C8C91C96187E1D068"
+    }
+  ],
+  "total_cases": 2293,
+  "verification": "cargo test --locked --manifest-path <Twinkle Tray checkout>/rust/app/Cargo.toml --test unit_cases",
+  "main_process_recorder": "checks/record_twinkle_brightness.cjs"
+}

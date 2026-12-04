@@ -2,6 +2,9 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $repoRoot 'rust/Cargo.toml'
 $env:CARGO_TARGET_DIR = Join-Path $repoRoot '.build'
+New-Item -ItemType Directory -Path $env:CARGO_TARGET_DIR -Force | Out-Null
+icacls $env:CARGO_TARGET_DIR /setintegritylevel '(OI)(CI)M' /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Cannot label build directory for medium integrity tools' }
 
 cargo fmt --manifest-path $manifest --check
 if ($LASTEXITCODE -ne 0) { throw 'cargo fmt failed' }

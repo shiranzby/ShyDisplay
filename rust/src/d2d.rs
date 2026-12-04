@@ -59,12 +59,15 @@ pub unsafe fn shape(
     border: COLORREF,
     ellipse: bool,
 ) -> bool {
-    if r.right <= r.left || r.bottom <= r.top {
+    if r.right - r.left < 2 || r.bottom - r.top < 2 {
         return false;
     }
     // Snapshot the existing background so GDI's clip region and opaque controls
     // keep their correct surface color at antialiased edges.
     let background = GetPixel(dc, r.left, r.top);
+    if background == COLORREF(0xFFFF_FFFF) {
+        return false;
+    }
     PAINTER.with(|cell| {
         let mut painter = cell.borrow_mut();
         if painter.is_none() {
@@ -90,11 +93,11 @@ pub unsafe fn shape(
         if ellipse {
             let e = D2D1_ELLIPSE {
                 point: D2D_POINT_2F {
-                    x: (bounds.right + 0.5) / 2.,
-                    y: (bounds.bottom + 0.5) / 2.,
+                    x: (bounds.left + bounds.right) / 2.,
+                    y: (bounds.top + bounds.bottom) / 2.,
                 },
-                radiusX: bounds.right / 2.,
-                radiusY: bounds.bottom / 2.,
+                radiusX: (bounds.right - bounds.left) / 2.,
+                radiusY: (bounds.bottom - bounds.top) / 2.,
             };
             p.target.FillEllipse(&e, &p.brush);
             p.brush.SetColor(&color(border));

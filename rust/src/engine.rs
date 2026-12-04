@@ -1,5 +1,5 @@
 use crate::{
-    config::{display_is_selected, Config, CursorMode, DimOrder},
+    config::{display_is_selected, valid_display_id, Config, CursorMode, DimOrder},
     storage,
 };
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use std::{
     collections::BTreeSet,
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -17,11 +18,104 @@ pub enum Kind {
     Internal,
     External,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrightnessAccess {
+    #[default]
+    Dxva2,
+    Vcp10,
+    CustomVcp(u8),
+}
+
+impl BrightnessAccess {
+    pub(crate) fn is_standard(&self) -> bool {
+        *self == Self::Dxva2
+    }
+
+    /// Reject destructive/factory-reset/power VCP codes as primary brightness controls.
+    pub const fn is_safe_custom_vcp(code: u8) -> bool {
+        code != 0x00 && !matches!(code, 0x04 | 0x05 | 0x06 | 0x08 | 0x0A | 0xB0 | 0xD6)
+    }
+
+    pub const fn vcp_code(self) -> Option<u8> {
+        match self {
+            Self::Dxva2 => None,
+            Self::Vcp10 => Some(0x10),
+            Self::CustomVcp(code) => Some(code),
+        }
+    }
+
+    pub const fn is_vcp(self) -> bool {
+        self.vcp_code().is_some()
+    }
+
+    pub fn from_vcp_code(code: u8) -> Result<Self, String> {
+        if !Self::is_safe_custom_vcp(code) {
+            return Err(format!(
+                "VCP 0x{code:02X} 为重置或电源控制码，不可用作主亮度滑块"
+            ));
+        }
+        Ok(if code == 0x10 {
+            Self::Vcp10
+        } else {
+            Self::CustomVcp(code)
+        })
+    }
+
+    pub fn parse_hex_code(raw: &str) -> Result<u8, String> {
+        let trimmed = raw.trim();
+        let hex = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex.is_empty() || hex.len() > 2 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("请输入两位十六进制 VCP 码，例如 0x13 或 6B".into());
+        }
+        u8::from_str_radix(hex, 16).map_err(|_| "请输入两位十六进制 VCP 码，例如 0x13 或 6B".into())
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Dxva2 => "DXVA2".into(),
+            Self::Vcp10 => "VCP 0x10".into(),
+            Self::CustomVcp(code) => format!("VCP 0x{code:02X}"),
+        }
+    }
+}
+
+impl Serialize for BrightnessAccess {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Dxva2 => serializer.serialize_str("dxva2"),
+            Self::Vcp10 => serializer.serialize_str("vcp10"),
+            Self::CustomVcp(code) => serializer.serialize_str(&format!("vcp:0x{code:02x}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BrightnessAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "dxva2" => Ok(Self::Dxva2),
+            "vcp10" | "vcp:0x10" | "vcp:10" => Ok(Self::Vcp10),
+            other => {
+                let code_str = other.strip_prefix("vcp:").unwrap_or(other);
+                let code = Self::parse_hex_code(code_str).map_err(serde::de::Error::custom)?;
+                Self::from_vcp_code(code).map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
     pub name: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "BrightnessAccess::is_standard")]
+    pub access: BrightnessAccess,
     pub min: u32,
     pub value: u32,
     pub max: u32,
@@ -79,6 +173,44 @@ pub fn measurement_config(cfg: &Config) -> Config {
 pub struct Change {
     pub device: Device,
     pub value: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SdrChange {
+    pub logical_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub before: u32,
+    pub value: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SdrChangeResult {
+    pub logical_id: String,
+    pub device_id: String,
+    pub requested: u32,
+    pub before: u32,
+    pub after: Option<u32>,
+    pub confirmed: bool,
+    pub verify_reads: usize,
+    pub elapsed_ms: f64,
+    pub error: Option<String>,
+}
+
+impl SdrChangeResult {
+    pub(crate) fn failed(change: &SdrChange, error: String) -> Self {
+        Self {
+            logical_id: change.logical_id.clone(),
+            device_id: change.device_id.clone(),
+            requested: change.value,
+            before: change.before,
+            after: None,
+            confirmed: false,
+            verify_reads: 0,
+            elapsed_ms: 0.0,
+            error: Some(error),
+        }
+    }
 }
 #[derive(Debug, Serialize)]
 pub struct ChangeResult {
@@ -184,6 +316,7 @@ impl<'a> WriteAcknowledgements<'a> {
     }
 }
 pub trait Backend {
+    fn configure_brightness(&mut self, _cfg: &Config) {}
     fn scan(&mut self) -> Result<Inventory, String>;
     fn scan_required(&mut self, request: ScanRequest) -> Result<Inventory, String> {
         let mut inventory = self.scan()?;
@@ -220,6 +353,56 @@ pub trait Backend {
     }
     fn write(&mut self, id: &str, kind: Kind, value: u32) -> Result<(), String>;
     fn read(&mut self, id: &str, kind: Kind) -> Result<u32, String>;
+    /// None is a confirmed inactive HDR state. An unavailable probe must not
+    /// fall through to another brightness channel.
+    fn sdr_level(&mut self, _id: &str) -> Result<Option<u32>, String> {
+        Err("当前显示后端不支持 SDR 白级".into())
+    }
+    fn standalone_sdr_level(
+        &mut self,
+        _path: &str,
+    ) -> Result<Option<(String, String, Kind, u32)>, String> {
+        Ok(None)
+    }
+    fn read_sdr(&mut self, _id: &str) -> Result<u32, String> {
+        Err("当前显示后端不支持 SDR 白级".into())
+    }
+    fn write_sdr(
+        &mut self,
+        _id: &str,
+        _raw: u32,
+        _current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        Err("当前显示后端不支持 SDR 白级".into())
+    }
+    fn apply_sdr(
+        &mut self,
+        changes: &[SdrChange],
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<SdrChangeResult> {
+        let batch_start = Instant::now();
+        changes
+            .iter()
+            .map(|change| {
+                confirm_sdr_change_after_snapshot(
+                    self,
+                    change,
+                    current,
+                    batch_start,
+                    |backend| backend.read_sdr(&change.device_id),
+                    |backend, value| backend.write_sdr(&change.device_id, value, current),
+                )
+            })
+            .collect()
+    }
+    fn apply_brightness_batch(
+        &mut self,
+        changes: &[Change],
+        sdr: &[SdrChange],
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> (Vec<ChangeResult>, Vec<SdrChangeResult>) {
+        (self.apply(changes, current), self.apply_sdr(sdr, current))
+    }
     fn cursor(&mut self, hidden: bool) -> Result<(), String>;
     /// The UI adapter applies the cursor and overlay in one UI-thread dispatch.
     /// A recovery journal has already committed before this is called.
@@ -290,6 +473,62 @@ pub trait Backend {
         }
     }
 }
+
+pub(crate) fn confirm_sdr_change_after_snapshot<T: ?Sized>(
+    state: &mut T,
+    change: &SdrChange,
+    current: &(dyn Fn() -> bool + Sync),
+    batch_start: Instant,
+    mut read: impl FnMut(&mut T) -> Result<u32, String>,
+    mut write: impl FnMut(&mut T, u32) -> Result<(), String>,
+) -> SdrChangeResult {
+    let mut verify_reads = 0;
+    let result = (|| {
+        if !current() {
+            return Ok(false);
+        }
+        if change.before != change.value {
+            write(state, change.value)?;
+        }
+        let verify_started = Instant::now();
+        loop {
+            if !current() {
+                return Ok(false);
+            }
+            verify_reads += 1;
+            let actual = read(state)?;
+            if !current() {
+                return Ok(false);
+            }
+            if actual == change.value {
+                return Ok(true);
+            }
+            if verify_started.elapsed() >= Duration::from_millis(600) {
+                return Err(format!(
+                    "SDR 白级回读超时（目标 {}，实际 {actual}）",
+                    change.value
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    let confirmed = matches!(result, Ok(true));
+    let error = result
+        .as_ref()
+        .err()
+        .map(|error| format!("{}：{error}", change.name));
+    SdrChangeResult {
+        logical_id: change.logical_id.clone(),
+        device_id: change.device_id.clone(),
+        requested: change.value,
+        before: change.before,
+        after: confirmed.then_some(change.value),
+        confirmed,
+        verify_reads,
+        elapsed_ms: batch_start.elapsed().as_secs_f64() * 1000.0,
+        error,
+    }
+}
 pub(crate) fn confirm_change<T: ?Sized>(
     state: &mut T,
     change: &Change,
@@ -323,6 +562,11 @@ pub(crate) fn confirm_change<T: ?Sized>(
         write_ms = call.elapsed().as_secs_f64() * 1000.0;
         written?;
         let start = Instant::now();
+        let timeout = if change.device.kind == Kind::Hdr {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(600)
+        };
         loop {
             if !current() {
                 return Ok(false);
@@ -339,7 +583,7 @@ pub(crate) fn confirm_change<T: ?Sized>(
             if actual == change.value {
                 return Ok(true);
             }
-            if start.elapsed() >= Duration::from_millis(600) {
+            if start.elapsed() >= timeout {
                 return Err(format!("回读超时（目标 {}，实际 {actual}）", change.value));
             }
             let wait = Instant::now();
@@ -401,6 +645,11 @@ pub(crate) fn confirm_change_after_snapshot_with_ack<T: ?Sized>(
         // Posting presentation must not wait for UI or defer this lane's read.
         written();
         let verify_start = Instant::now();
+        let timeout = if change.device.kind == Kind::Hdr {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(600)
+        };
         loop {
             if !current() {
                 return Ok(false);
@@ -416,7 +665,7 @@ pub(crate) fn confirm_change_after_snapshot_with_ack<T: ?Sized>(
             if actual == change.value {
                 return Ok(true);
             }
-            if verify_start.elapsed() >= Duration::from_millis(600) {
+            if verify_start.elapsed() >= timeout {
                 return Err(format!("回读超时（目标 {}，实际 {actual}）", change.value));
             }
             let wait_start = Instant::now();
@@ -439,9 +688,19 @@ pub struct Journal {
     pub cursor_hidden: bool,
 }
 impl Journal {
+    pub(crate) fn update_version(&mut self) {
+        // A version-1 reader uses only the standard interface. It must reject
+        // a journal whose original values belong to the low-level interface.
+        self.version = if self.entries.iter().any(|d| !d.access.is_standard()) {
+            2
+        } else {
+            1
+        };
+    }
+
     fn validate(&self) -> Result<(), String> {
         let mut identities = BTreeSet::new();
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
             || self.entries.iter().any(|d| {
                 d.id.is_empty()
                     || !identities.insert((d.kind, d.id.to_ascii_lowercase()))
@@ -449,6 +708,16 @@ impl Journal {
                     || d.value > d.max
                     || (d.kind == Kind::Hdr && (d.min != 0 || d.max != 1))
                     || (d.kind == Kind::Internal && (d.min != 0 || d.max != 100))
+                    || (d.access.is_vcp()
+                        && (self.version != 2
+                            || d.kind != Kind::External
+                            || d.min != 0
+                            || !(1..=u32::from(u16::MAX)).contains(&d.max)
+                            || !d
+                                .access
+                                .vcp_code()
+                                .is_some_and(BrightnessAccess::is_safe_custom_vcp)
+                            || !d.id.strip_prefix("ddc:").is_some_and(valid_display_id)))
             })
         {
             return Err("恢复记录的设备身份或亮度范围无效，原始记录已保留".into());
@@ -578,6 +847,7 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
             out.total_ms = out.prepare_ms;
             return Ok(out);
         }
+        self.backend.configure_brightness(cfg);
         let inventory = self.backend.scan_selected(
             ScanRequest::from_config(cfg),
             cfg.selected_displays.as_deref(),
@@ -592,6 +862,7 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
                 Kind::Hdr => cfg.hdr_off && d.value != 0,
             })
             .collect();
+        journal.update_version();
         journal.validate()?;
         if !current() {
             out.superseded = true;
@@ -610,7 +881,15 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
             out.presentation_ms = Some(total.elapsed().as_secs_f64() * 1000.0);
         }
         out.superseded |= !current();
-        if out.channels == 0 && (cfg.dim_internal || cfg.dim_external) {
+        let explicit_empty = cfg
+            .selected_displays
+            .as_deref()
+            .is_some_and(|selected| selected.is_empty());
+        if !out.superseded
+            && !explicit_empty
+            && out.channels == 0
+            && (cfg.dim_internal || cfg.dim_external)
+        {
             out.warnings
                 .push("未完成硬件调光，当前仅使用黑色覆盖窗".into());
         }
@@ -619,10 +898,9 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
     }
     pub fn light(&mut self, current: impl Fn() -> bool + Sync) -> Result<Outcome, String> {
         let first = self.restore(&current, false)?;
-        if !current()
-            || !self.has_pending_recovery()
-            || !first.changes.iter().any(|r| r.result.is_err())
-        {
+        let needs_retry = first.changes.iter().any(|r| r.result.is_err())
+            || (self.has_pending_recovery() && !first.superseded && !first.warnings.is_empty());
+        if !current() || !self.has_pending_recovery() || !needs_retry {
             return Ok(first);
         }
         // Healthy restores take one pass. Only failed devices/dependencies
@@ -668,22 +946,32 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
         } else {
             &hdr_entries
         };
+        let mut prepare_failed = false;
         if !prepare.is_empty() {
-            out.warnings
-                .extend(self.backend.prepare_restore(prepare, allow_reuse)?);
+            match self.backend.prepare_restore(prepare, allow_reuse) {
+                Ok(warnings) => out.warnings.extend(warnings),
+                Err(error) => {
+                    out.warnings.push(error);
+                    prepare_failed = true;
+                }
+            }
         }
         out.prepare_ms = milliseconds(total.elapsed());
-        let early = self.apply_groups(
-            &journal.entries,
-            true,
-            &current,
-            &mut out,
-            if allow_reuse {
-                None
-            } else {
-                Some(journal.cursor_hidden)
-            },
-        );
+        let early = if prepare_failed {
+            None
+        } else {
+            self.apply_groups(
+                &journal.entries,
+                true,
+                &current,
+                &mut out,
+                if allow_reuse {
+                    None
+                } else {
+                    Some(journal.cursor_hidden)
+                },
+            )
+        };
         let mut presentation_confirmed = false;
         if let Some(ack) = early {
             match ack.result {
@@ -733,6 +1021,7 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
             self.store.clear()?;
             self.journal = None;
         } else {
+            remaining.update_version();
             self.store.save(&remaining)?;
             self.journal = Some(remaining);
         }
@@ -878,6 +1167,35 @@ fn milliseconds(duration: Duration) -> u32 {
 }
 
 #[cfg(test)]
+mod custom_vcp_tests {
+    use super::BrightnessAccess;
+
+    #[test]
+    fn custom_vcp_access_roundtrips_and_rejects_destructive_codes() {
+        for (raw, expected) in [
+            ("\"dxva2\"", BrightnessAccess::Dxva2),
+            ("\"vcp10\"", BrightnessAccess::Vcp10),
+            ("\"vcp:0x10\"", BrightnessAccess::Vcp10),
+            ("\"vcp:0x13\"", BrightnessAccess::CustomVcp(0x13)),
+            ("\"vcp:0x6b\"", BrightnessAccess::CustomVcp(0x6B)),
+        ] {
+            let parsed: BrightnessAccess = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&parsed).unwrap();
+            let reparsed: BrightnessAccess = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(reparsed, expected);
+        }
+        for bad in [0x00u8, 0x04, 0x05, 0x06, 0x08, 0x0A, 0xB0, 0xD6] {
+            assert!(BrightnessAccess::from_vcp_code(bad).is_err());
+        }
+        assert_eq!(
+            BrightnessAccess::from_vcp_code(0x13).unwrap().vcp_code(),
+            Some(0x13)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -959,6 +1277,7 @@ mod tests {
                         } else {
                             Kind::External
                         },
+                        access: BrightnessAccess::Dxva2,
                         min: 0,
                         value,
                         max: if id == "hdr-a" { 1 } else { 100 },
@@ -1315,6 +1634,7 @@ mod tests {
                 id: "test".into(),
                 name: "test".into(),
                 kind: Kind::External,
+                access: BrightnessAccess::Dxva2,
                 min: 0,
                 value: 75,
                 max: 100,

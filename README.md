@@ -1,217 +1,195 @@
-# screen-toggle
+# ShyDisplay
 
-**用 Rust 和 Win32 编写的一键熄屏工具：单个 EXE、低内存占用、多屏并行调光、快速恢复桌面。**
+**A lightweight, native Windows display management utility for multi-monitor brightness, power control, HDR, and automation.**
 
-通过全屏黑色覆盖窗与显示器亮度控制，使屏幕变暗，同时让系统、下载任务和远程桌面继续运行。适合需要暂时隐藏本机画面、又希望电脑继续工作的场景。
+**ShyDisplay（Shy 显示管家 / 多屏控制中心）** 使用 **Rust 与原生 Win32 / GDI+ / DWM** 编写：单文件 **~2.31 MB**、冷启动约 **114 ms**、静默常驻约 **2.2 MB** 私有内存。整合多屏独立/联动调光、DDC/CI VCP 属性、HDR 下 SDR 白级、定时/日照/应用自动化、局域网 UDP 与本机 CLI，并内建双轨一键熄屏与原值恢复保护。
 
-[下载 v0.4.0](https://github.com/shiranzby/screen-toggle/releases/tag/v0.4.0) · [更新记录](CHANGELOG.md) · [代码架构](docs/ARCHITECTURE.md) · [验证与性能口径](docs/VALIDATION.md) · [Twinkle Tray 对比与路线图](docs/TWINKLE_TRAY_COMPARISON.md)
+[下载 v1.0.0](https://github.com/shiranzby/ShyDisplay/releases/tag/v1.0.0) · [更新记录](CHANGELOG.md) · [代码架构](docs/ARCHITECTURE.md) · [显示管理设计](docs/DISPLAY_CONTROL_DESIGN.md) · [验证与性能口径](docs/VALIDATION.md)
 
-v0.4.0 增加两套独立的全局／桌面键盘或鼠标触发、单双击开关与逐屏选择，修复 HDR 和 WMI 相关恢复问题。黑屏后同一桌面手势可亮屏；内外屏调光开关合并为一行。桌面触发默认关闭，亮屏时排除图标、其它窗口和酷呆接管区域。详见[恢复说明](docs/RECOVERY_AND_MOUSE.md)与[选屏说明](docs/DISPLAY_SELECTION.md)。
+---
 
-## 设置面板
+## 界面预览（v1.0.0 · WinUI 3 Fluent 2 浅色 / 深色）
 
-支持浅色、深色和跟随系统三种主题。以下为 v0.4.0 隔离测试模式下的真实面板截图，热键与开关为示例配置，截图过程不修改真实亮度。
+支持 **Windows 11 Fluent（贴近 WinUI 3）** 与 **经典** 两种界面风格，以及浅色、深色、跟随系统三种主题（自动跟随 Windows 系统主题色并内置对比度保护），并在设置页顶部与托盘浮层均提供深浅模式一键切换（支持简体中文 / English 免重启实时切换）。
+
+### 设置主面板（WinUI 3 左侧 NavigationView + 分层内容画布 + 抗锯齿矢量图标）
 
 <table>
-  <tr><th width="50%">浅色</th><th width="50%">深色</th></tr>
+  <tr><th width="50%">WinUI 3 Fluent · 浅色</th><th width="50%">WinUI 3 Fluent · 深色</th></tr>
   <tr>
-    <td><img src="docs/images/settings-v0.4-light.png" alt="screen-toggle v0.4.0 浅色设置面板" width="100%"></td>
-    <td><img src="docs/images/settings-v0.4-dark.png" alt="screen-toggle v0.4.0 深色设置面板" width="100%"></td>
+    <td><img src="docs/images/settings-v1.0-light.png" alt="ShyDisplay v1.0.0 浅色设置面板" width="100%"></td>
+    <td><img src="docs/images/settings-v1.0-dark.png" alt="ShyDisplay v1.0.0 深色设置面板" width="100%"></td>
   </tr>
 </table>
 
-## 特点
+### 托盘快捷浮层（Windows 11 Quick Settings 风格 + 单缓冲零闪烁 + 内置四档预设）
 
-### 原生、轻量
+<table>
+  <tr><th width="50%">托盘浮层 · 浅色</th><th width="50%">托盘浮层 · 深色</th></tr>
+  <tr>
+    <td align="center"><img src="docs/images/tray-v1.0-light.png" alt="ShyDisplay v1.0.0 浅色托盘浮层" width="68%"></td>
+    <td align="center"><img src="docs/images/tray-v1.0-dark.png" alt="ShyDisplay v1.0.0 深色托盘浮层" width="68%"></td>
+  </tr>
+</table>
 
-- **Rust + windows-rs + Win32 API**，默认采用 GDI/GDI+ 绘制界面。
-- v0.4.0 发布文件约 **741 KiB**，下载一个 EXE 即可使用。
-- 运行时无需安装 Python、.NET、Qt、Electron、WebView 或 XAML 框架。
-- v0.4.0 托盘冷启动实测私有提交约 **2.39 MiB**，工作集约 **12.91 MiB**。这是默认输入配置下的托盘样本；启用监听、显示设置或操作硬件后的占用可能更高。
+---
 
-以上来自本发布构建的单机采样，没有主动裁剪工作集。私有提交和工作集是不同指标，也未对 Twinkle Tray 做同环境资源测量。[查看测量条件](docs/VALIDATION.md#资源占用)
+## 核心特性
 
-### 快速切换，多屏并行
+### 1. 极致原生与低资源占用
+- **Rust + windows-rs + 原生 Win32 API**：零 Electron / Chromium / WebView2 / .NET / Python 运行时依赖，单个绿色可执行文件（约 **2.31 MB**）开箱即用。
+- **单缓冲防闪烁渲染**：设置面板与托盘浮层均采用离屏单缓冲合成、DWM 首帧遮罩及脏区裁剪，快速切页、滚轮滚动与托盘拖动联动时零闪烁、零残留。
+- **隐藏后自动释放面板资源（默认开启）**：设置窗口隐藏至托盘闲置 **3 分钟** 后自动销毁窗口并释放 GDI+ / 控件 / USER 对象（实测 USER 对象即时下降约 **70%**），再次打开时按需秒级重建并恢复上次停留页面。
 
-- “先黑后熄”先呈现黑窗，再执行背光调节，减少等待时仍看到桌面的时间。
-- 黑窗与光标策略在同一个 UI 操作中切换；恢复时也一起提交。
-- 外接屏通过 **DDC/CI** 调光，内置屏通过 **WMI** 调光；不同设备并行，同一设备的请求保持顺序。
-- 默认亮屏方式为“写入完成即撤窗”：全部目标写入成功后恢复桌面和光标，后台继续精确回读。
-- v0.4.0 的 Type-C 两轮正常亮屏测试，引擎到 UI 恢复确认约 **60–73 ms**，完整请求约 **106–119 ms**；硬件批次含精确回读约 **104–117 ms**。这是单屏两轮样本，不是面板物理响应或所有多屏组合的保证。
+### 2. 双轨一键熄屏与高可靠恢复保护
+- **模拟熄屏**：黑窗覆盖所选屏幕并保留桌面窗口布局，通过 **DDC/CI**（外接屏）与 **WMI**（内置屏）异屏并行压暗背光，支持点击穿透、屏幕捕获排除（远控友好）、多种光标策略与临时关闭 HDR。
+- **物理熄屏**：独立选屏与热键，支持 Windows 休眠全部显示器及兼容外接屏的 DDC/CI `0xD6` 电源/待机控制。
+- **原值持久化与断电恢复**：任何硬件修改（背光、HDR、VCP、SDR 白级、Gamma 曲线）前均先原子持久化原始基线；写入成功后可提前撤窗、后台精确回读确认；异常重启或显示器掉线重连后按完整 PnP/WMI 设备身份精确恢复，不串台、不回退误控其它屏幕。
 
-速度受显示器固件、DDC/CI、驱动和 WMI 实现影响。[查看计时边界](docs/VALIDATION.md#切换延迟)
+### 3. 全功能多屏显示管理与自动化
+- **多屏日常调光与校准**：逐屏滑块、亮度联动、逐屏重命名/排序/隐藏、多点校准曲线、自定义主亮度 VCP 码（`DXVA2 / 0x10 / 0x13 / 0x6B / 0x12 / 自定义安全 VCP 码`）、Windows 屏幕编号识别。
+- **高级画质与 HDR 控制**：DDC/CI 对比度（`0x12`）、音量（`0x62`）、输入源（`0x60`）、自定义 VCP 读写与能力解析、HDR 下的 SDR 白级（`80–480 nit`，4 nit 步进，并可设为 HDR 主滑块），支持在概览页与托盘内联快捷条一键直达。
+- **内置预设与自动化引擎**：预置 **`夜间（20%）`、`50%`、`75%`、`白天（100%）`** 四档开箱即用预设（支持全部屏幕与逐屏覆写 + Windows 深浅模式联动）；支持固定时间/时段、日出日落经纬度计算、时点间平滑渐变、前台应用亮度规则、空闲自动压暗（全屏/媒体播放自动暂停）以及开机/唤醒/重连自动恢复亮度。
+- **触发方式与远程/脚本接口**：全局热键、桌面空白键鼠热键（含单双击、酷呆桌面避让）、托盘图标滚轮调光、调光档位/预设/VCP 快捷键；兼容 Twinkle Tray 本机 CLI（`--List`、`--MonitorNum`、`--MonitorID`、`--Set`、`--Offset`、`--VCP`、`--UseTime`）与局域网 **`--UDP` / `--UDP=<port>`** JSON 远程控制服务（LAN 模式强制非空密钥与常量时间鉴权）。
+- **实验功能**：
+  - **Gamma 软件压暗**：支持低于硬件 `0%` 继续软件压暗（`0–85%`），强制保留最低 `15%` 可读安全底线，持久化 `gamma-recovery.json` 并在关闭/退出时自动还原。
+  - **环境光自动调光**：支持 Windows 内置环境光传感器（`ISensorManager` COM）与局域网 Yocto-Light VirtualHub HTTP/JSON，内置感知照度曲线、3 点平滑、滞回死区与手动调光 10 分钟让步。
+- **迁移、诊断与安全更新**：
+  - 支持一键预览并逐屏映射导入 Twinkle Tray 配置（`settings.json` + `known-displays.json`）。
+  - 内置只读「逐屏能力诊断」与 JSON 导出（UU 私有 IPC 探测永久禁用）。
+  - 支持正式版/预览版更新通道检查，并提供**可选「静默自动更新」**（默认关闭）：开启后仅从官方 GitHub Releases HTTPS 地址下载，强制校验 **SHA-256**（每跳重定向域名均白名单验证），通过后原子替换 EXE 并自动清理 `.old` 备份，失败自动回滚。
 
-### 恢复保护
+---
 
-- 硬件改动前持久保存逐设备原始状态，恢复按设备身份匹配。
-- 保留亮度写入后的精确回读，确认成功才清除相应恢复记录。
-- 快速反向切换使用代际取消，旧任务结束后再处理后续操作。
-- 退出、部分失败和异常重启均有恢复路径；失败项继续保留记录。
-- 可选熄屏时关闭 HDR，并在恢复时还原原有状态。
+## 资源占用与 Twinkle Tray 优劣势对比
 
-## 功能一览
+> 以下资源数据均为 **同机、同一时刻** 对本机运行中的 **Twinkle Tray `v1.17.2.0`** 与 **ShyDisplay** 的只读实测快照及隔离非活动桌面多情景压测结果。
 
-| 设置 | 作用 |
-| --- | --- |
-| 全局热键 | 默认 `Ctrl + Alt + S`；点击录入后可修改，`Esc` 取消 |
-| 桌面热键 | 独立启用，可录键盘、左／右／中键与侧键；桌面空白触发，黑屏时在覆盖区亮屏 |
-| 双击触发 | 全局与桌面分别设置，开启后连续按两次，关闭后按一次 |
-| 面板主题 | 浅色、深色、跟随系统 |
-| 熄屏时光标 | 自动判断、始终隐藏、始终保留；亮屏时恢复指针 |
-| 外接屏 / 内置屏 | 分别选择是否通过 DDC/CI、WMI 压暗背光 |
-| 切换屏幕 | 全部屏幕或指定屏幕，按完整身份保存；断连不自动换目标 |
-| 关闭 HDR | 熄屏时关闭，亮屏时恢复原状态 |
-| 熄屏顺序 | 先黑后熄、先熄后黑、淡入并行 |
-| 亮屏方式 | 写入完成即撤窗，或完整确认后追加固定延迟 |
-| 调光耗时 | `0–500 ms`，控制固定延迟模式恢复后保留黑窗的时间；可检测参考值 |
-| 定时熄屏 | 每天按指定时间熄屏、亮屏；手动操作后 10 分钟内定时让步 |
-| 开机静默启动 | 当前用户登录后驻留托盘；手动双击仍显示设置 |
-| 关闭窗口时 | 隐藏到托盘，或恢复屏幕后退出 |
+### 1. 同机常驻资源实测对比
 
-“自动判断”只接受本机正在被控制的桌面会话证据。第三方远控适配尚有未验证边界；需要远控时稳定保留光标，可直接选择“始终保留”。
+| 对比维度 | Twinkle Tray `v1.17.2.0`（Electron） | ShyDisplay `v1.0.0`（Rust + Win32） | 差异 / 倍率 |
+| --- | ---: | ---: | --- |
+| **磁盘占用 / 文件数** | **297.00 MB**（304 文件，另含 AppData 6.73 MB） | **~2.31 MB**（单文件绿色 EXE，1 文件） | 体积小约 **128 倍** |
+| **常驻进程数** | **5 个**（主进程 + GPU + 网络 + 2 渲染/后台） | **1 个** | 少 **5 倍** |
+| **总线程数** | **159** | **8** | 少约 **20 倍** |
+| **内核句柄数（Handles）** | **2,925** | **154–284** | 少 **10–19 倍** |
+| **私有提交内存（Private Commit）** | **349.02 MB**（峰值累计 435.78 MB） | **2.18–4.65 MB**（峰值 5.20 MB） | 省 **75–160 倍（>98%）** |
+| **瞬时物理工作集（Working Set）** | 32.65 MB*（久置后被 Windows 换出至页面文件） | 12.20–25.34 MB（含系统共享 DLL） | 见下方说明 |
+| **活跃峰值工作集（Peak WS）** | **单进程高达 219.85 MB**（5 进程峰值和 865.59 MB） | **12.20–26.61 MB** | 活跃期低约一个数量级 |
+| **冷启动就绪耗时** | ~1,000–3,000 ms（拉起 Chromium 多进程） | **114.4 ms** | 启动快 **10 倍以上** |
 
-只切换部分屏幕时保留全局指针，方便使用其余屏幕。通用亮度滑块、校准曲线、应用配置与其它 DDC 功能属于[后续计划](docs/TWINKLE_TRAY_COMPARISON.md)，尚未实现。
+*\*注：Electron 应用长时间后台闲置时，Windows 会把未访问的私有内存换出到 `pagefile.sys`，使瞬时工作集看似缩小，但 **Private Commit（349 MB）** 与呼出界面时的 **Peak WS（单进程 158–220 MB）** 反映了真实内存开销。*
+
+### 2. `ShyDisplay` 分情景实测（三屏隔离环境）
+
+| 使用情景 | Private Commit | Working Set | Handles | GDI | USER | 说明 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **开机静默驻留托盘（未开窗）** | **2.18 MB** | **12.20 MB** | 154 | 10 | 7 | 冷启动就绪 **114.4 ms** |
+| **呼出托盘亮度浮层** | **2.59 MB** | **14.18 MB** | 164 | 29 | 29 | 仅增加 `+0.41 MB` |
+| **打开设置面板并遍历 5 页** | **6.14–11.72 MB** | **31.18–39.59 MB** | 416–500 | 108–125 | 184–220 | 连续开关窗 30 次零泄漏 |
+| **隐藏闲置 3 分钟自动释放后** | **5.92 MB** | **31.16 MB** | 410 | **79**（↓25） | **54**（↓130 / **-70.7%**） | 再次打开按需秒级重建并恢复原页 |
+| **全实验服务开启驻留（UDP+Gamma+ALS）** | **2.21 MB** | **12.23 MB** | 154 | 10 | 7 | 多服务常驻几乎零额外内存 |
+
+### 3. 客观优劣势总结
+
+| 维度 | `ShyDisplay` 优势 | `Twinkle Tray` 优势 |
+| --- | --- | --- |
+| **资源与续航** | 单文件 ~2.31 MB、无 GPU 进程、2–6 MB 级私有内存、114 ms 瞬启、隐藏闲置自动释放界面对象，对轻薄本与长期驻留极其友好。 | — |
+| **熄屏与安全恢复** | 独有「模拟黑窗 + 背光压暗 + 光标/远控保护 + 物理熄屏」双轨设计；DDC/WMI/HDR/VCP/SDR/Gamma 全链路持久化原值与精确回读。 | — |
+| **多屏并发与身份隔离** | 按完整 PnP/WMI 设备身份区分同名/同型号多屏，不同屏幕并行调光、同屏有序，断连不串台。 | — |
+| **硬件兼容样本** | 已覆盖标准 DDC/CI、WMI、HDR SDR、自定义 VCP、Gamma 与 ALS，但 Studio Display USB 及小众固件实机样本仍在持续扩充。 | 开源多年且拥有庞大的全球社区用户基数，针对各类怪异 DDC/CI 固件与老旧显卡驱动的实机兼容反馈更丰富。 |
+| **多语言与分发渠道** | 当前支持简体中文 / English 双语与 GitHub Releases 直链（支持可选 SHA-256 校验静默自动更新）。 | 提供 30+ 社区翻译语言，并已上架 Microsoft Store 与 Winget 官方仓库。 |
+| **动效复杂度** | 原生 Win32 + GDI+/Direct2D 零闪烁绘制，响应直接跟手；复杂非线性过渡动画定制成本高于 Web CSS。 | 基于 Chromium/HTML/CSS，自带丰富的网页级过渡动效与样式灵活性（以更高内存和进程开销为代价）。 |
+
+---
 
 ## 下载与使用
 
-1. 打开 [Releases](https://github.com/shiranzby/screen-toggle/releases)，下载 `screen-toggle-v0.4.0-windows-x64.exe`。当前提供 Windows x64 版本，面向 Windows 10/11。
-2. 双击打开设置页，按需选择内置屏、外接屏、光标和亮屏方式。更改自动保存。
-3. 按 `Ctrl + Alt + S` 或点击“立即熄屏”；再次执行即可恢复。也可通过托盘菜单操作。
-4. 需要登录后后台运行时，启用“开机静默启动”。关闭面板默认隐藏到托盘。
+1. 前往 [GitHub Releases](https://github.com/shiranzby/ShyDisplay/releases/tag/v1.0.0) 下载 **`ShyDisplay-v1.0.0-windows-x64.exe`**（面向 Windows 10 / 11 x64）。
+2. （推荐）使用同页发布的 `.sha256` / `SHA256SUMS.txt` 核验文件完整性：
+   ```powershell
+   Get-FileHash .\ShyDisplay-v1.0.0-windows-x64.exe -Algorithm SHA256
+   ```
+3. 直接双击运行即可打开设置面板；左键托盘图标呼出快速亮度与预设浮层，右键托盘图标访问菜单与退出。
+4. 如需登录后静默常驻托盘，在「设置 → 启动与关闭」开启 **开机静默启动**；也可命令行静默启动：
+   ```powershell
+   .\ShyDisplay-v1.0.0-windows-x64.exe --silent
+   ```
 
-正常使用无需开发环境。可用下列命令核对下载文件，并与 Release 中的 `.sha256` 文件比较：
+### 常用命令行与远程控制
 
 ```powershell
-Get-FileHash .\screen-toggle-v0.4.0-windows-x64.exe -Algorithm SHA256
+# 查看当前显示器与亮度列表（兼容 Twinkle Tray CLI）
+.\ShyDisplay-v1.0.0-windows-x64.exe --List
+
+# 设置 2 号屏幕亮度为 35% / 相对调整 -10%
+.\ShyDisplay-v1.0.0-windows-x64.exe --MonitorNum=2 --Set=35
+.\ShyDisplay-v1.0.0-windows-x64.exe --MonitorNum=2 --Offset=-10
+
+# 立即触发当前时段亮度规则
+.\ShyDisplay-v1.0.0-windows-x64.exe --UseTime
+
+# 启动时临时启用 UDP 远程控制服务（默认 14715，或指定端口）
+.\ShyDisplay-v1.0.0-windows-x64.exe --UDP=14715
+
+# 使用独立配置目录运行（须为绝对路径）
+.\ShyDisplay-v1.0.0-windows-x64.exe --data-dir "C:\ShyDisplayProfile"
 ```
 
-后台启动：
+### 数据目录与恢复记录
 
-```powershell
-.\screen-toggle-v0.4.0-windows-x64.exe --silent
-```
+默认配置目录为 `%APPDATA%\ShyDisplay\`：
 
-已有后台实例时，手动双击会重新显示设置页。
-
-### 配置与恢复记录
-
-默认数据目录为 `%APPDATA%\ScreenOffGuard\`。该目录名称保留用于兼容已有设置：
-
-| 文件 | 内容 |
+| 文件 | 用途 |
 | --- | --- |
-| `settings.json` | 主题、热键、调光策略、定时和启动偏好 |
-| `recovery.json` | 尚未完成恢复的设备状态；成功恢复后自动清除 |
+| `settings.json` | 全部界面、热键、显示器、UDP、Gamma、ALS、更新与面板释放偏好 |
+| `brightness-presets.json` | 亮度预设（首次自动预置 `夜间 / 50% / 75% / 白天`） |
+| `automation-rules.json` / `app-profiles.json` | 定时/日照自动化规则与前台应用亮度规则 |
+| `recovery.json` / `sdr-recovery.json` / `gamma-recovery.json` | 硬件修改前的原值恢复日志，成功恢复后自动清除（请勿在未恢复时手动删除） |
 
-需要独立配置时，可指定绝对路径：
+---
 
-```powershell
-.\screen-toggle-v0.4.0-windows-x64.exe --data-dir "C:\ScreenToggleProfile"
-```
+## 本地构建与离线验证
 
-如果恢复失败，先保持显示器连接，再尝试恢复或正常退出。程序下次启动会处理未完成的恢复记录；不要手动删除仍有待恢复设备的 `recovery.json`。
-
-## 工作原理
-
-1. **软件遮挡**：按所选显示器的区域创建黑窗，并应用光标策略。黑窗允许点击穿透，并请求 Windows 将其排除在屏幕捕获之外，便于远程操作；实际捕获结果取决于系统与远控软件的捕获路径。
-2. **背光调节**：读取设备原状态，保存恢复记录，再通过 DDC/CI 或 WMI 压暗。多块显示器独立并行执行。
-3. **恢复显示**：向设备写回原值。默认在所有写入成功后撤掉黑窗、恢复光标，后台继续回读；只有确认成功才清除恢复记录。
-
-这是软件熄屏和背光调节。电脑会继续工作，显示输出与显示器电源仍然开启；屏幕最低亮度是否全黑取决于硬件。需要系统锁屏或休眠时，应使用 Windows 对应功能。
-
-### “调光耗时”为什么不总能改变亮屏速度？
-
-该值只在“固定延迟”模式中生效：完整恢复确认后，再额外保留黑窗指定毫秒数。默认“写入完成即撤窗”不使用这段延迟，熄屏也不依靠它加速。
-
-“检测”会先压暗再恢复，并保留完整回读；参考值取两阶段较慢的整批确认耗时，上限 500 ms。它用于估计遮挡时间，修改这个数字不会让 DDC/CI 或 WMI 的硬件调用本身更快。
-
-## 源码与目录
-
-```text
-screen-toggle/
-├─ rust/
-│  ├─ Cargo.toml          # Rust 包、依赖与构建选项
-│  ├─ Cargo.lock          # 固定依赖版本
-│  ├─ build.rs            # Windows manifest 与图标资源
-│  ├─ icon.ico            # 应用图标
-│  ├─ src/
-│  │  ├─ main.rs          # 程序入口
-│  │  ├─ app.rs           # 托盘、消息分发、热键与后台任务协调
-│  │  ├─ panel.rs         # 设置页布局、绘制与原生控件交互
-│  │  ├─ engine.rs        # 熄屏/恢复事务、取消、回读与恢复记录
-│  │  ├─ native.rs        # DDC/CI、WMI、HDR 设备后端
-│  │  ├─ config.rs        # 配置模型、校验与旧配置兼容
-│  │  ├─ storage.rs       # 配置和恢复记录的原子落盘
-│  │  ├─ remote.rs        # 远控会话证据与光标自动策略
-│  │  ├─ schedule.rs      # 每日定时和手动操作优先策略
-│  │  ├─ theme.rs         # 浅色/深色/系统配色
-│  │  ├─ about.rs         # 关于窗口
-│  │  ├─ desktop_mouse.rs # 输入钩子、桌面命中与黑屏唤醒门禁
-│  │  ├─ display_picker.rs # 逐屏选择窗口与分页
-│  │  ├─ antialias.rs     # GDI+ 抗锯齿绘制
-│  │  ├─ d2d.rs           # 可选 Direct2D 绘制实验
-│  │  ├─ win.rs           # 通用 Win32 窗口、字体与字符串辅助
-│  │  └─ lib.rs           # 领域逻辑与后端的库入口
-│  ├─ tests/              # 恢复失败与屏幕选择集成反例
-│  └─ examples/           # 调度与硬件链路诊断程序
-├─ checks/                # 构建、UI、资源与硬件验证脚本
-│  └─ evidence/           # 当前发布版本的少量验证结果
-├─ docs/
-│  ├─ images/             # README 使用的真实面板截图
-│  ├─ ARCHITECTURE.md     # 模块边界、线程和操作链路
-│  ├─ VALIDATION.md       # 测量条件、结果与验证范围
-│  └─ TWINKLE_TRAY_COMPARISON.md # 功能、架构与扩展路线
-├─ build.bat              # Windows 一键构建入口
-├─ start.bat              # 启动本地构建产物
-├─ CHANGELOG.md           # 版本变化
-├─ VERSION                # 当前发布版本
-└─ LICENSE                # MIT License
-```
-
-历史 Rust 版本通过各自的 Git 标签查看，不在当前分支重复堆放源码。当前开发代码位于 `rust/`。更多设计说明见 [ARCHITECTURE](docs/ARCHITECTURE.md)。
-
-## 本地构建
-
-准备 Windows 开发环境：
-
-- Rust 稳定版及 `x86_64-pc-windows-msvc` 工具链。
-- Visual Studio Build Tools 的“使用 C++ 的桌面开发”、MSVC 链接器与 Windows SDK。
-- PowerShell。
-
-在仓库根目录执行：
+开发环境需要 Windows 10/11、Rust 稳定版（`x86_64-pc-windows-msvc`）及 Visual Studio C++ Build Tools。
 
 ```powershell
+# 统一构建（依次执行 fmt、clippy -D warnings、285 项单测、release 编译并自动设置 Medium-IL）
 .\build.bat
 ```
 
-也可直接运行：
+运行无窗口离线模拟与本机 CLI 回放（不接触真实显示器，不修改日用配置）：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\checks\build_release.ps1
+python -X utf8 checks/verify_replays.py artifacts/sog.exe --with-local-cli
+python -X utf8 checks/verify_local_transport.py artifacts/sog.exe
+python -X utf8 checks/verify_profile_simulation.py artifacts/sog.exe
 ```
 
-脚本依次执行格式检查、全目标全 feature Clippy、单元测试和 release 编译。中间产物放在 `.build/`，最终程序为 `artifacts/sog.exe`；执行 `start.bat` 可启动。内部 Cargo 包名和本地产物名沿用 `sog`，GitHub 发行包使用 `screen-toggle` 命名。
-
-默认采用 GDI 绘制；`direct2d` feature 用于可选绘制对照。`checks/` 中的 Python 脚本仅供开发验证，运行发布 EXE 不需要 Python。硬件诊断会实际改变显示器状态，执行前应明确设备范围；具体说明见 [验证文档](docs/VALIDATION.md)。
+---
 
 ## 常见问题
 
-**外接显示器没有明显变暗？** 确认显示器支持 DDC/CI，并在显示器菜单中开启。转接器、扩展坞或驱动可能阻断亮度接口；黑窗仍可提供软件遮挡，但并不代表背光已经调低。
+- **外接显示器亮度无明显变化？** 请先在显示器 OSD 菜单中开启 **DDC/CI**；部分特殊固件显示器可在「显示器 → 显示器设置 → 亮度接口」切换 `0x10 / 0x13 / 0x6B / 0x12` 或自定义 VCP 码。
+- **关闭设置窗口后程序仍在运行？** 默认关闭动作为「隐藏到托盘」（且默认闲置 3 分钟后自动释放面板资源）；如需点击关闭即退出，可在「设置 → 启动与关闭」修改。
+- **静默自动更新安全吗？** 该选项默认关闭；开启后仅连接官方 `shiranzby/ShyDisplay` GitHub Releases HTTPS 域名，每跳重定向均校验域名白名单，强制验证官方 `.sha256` / `SHA256SUMS.txt` 一致后才执行原子替换，且仅在屏幕处于亮屏无未决恢复记录时重启。
+- **修改热键提示已被占用？** 该组合键已被系统或其它软件注册，请更换其它组合键，或按 `Esc` 取消录入。
 
-**远程画面仍然是黑色？** 黑窗的捕获排除依赖 Windows 与远控软件的捕获方式；切换远控捕获模式后需要重新验证。第三方远控连接识别目前未全面验证，UU 私有 IPC 探测保持禁用。
+---
 
-**关闭窗口后程序还在？** 默认动作是隐藏到托盘。可在“关闭窗口时”选择“退出程序”，或使用托盘的退出菜单。
+## 版本历史
 
-**修改热键失败？** 组合键可能已被其它程序占用。选择其它组合，或按 `Esc` 取消本次录入；注册冲突时保留原热键。
-
-## 版本
-
-| 版本 | 主要变化 |
+| 版本 | 里程碑摘要 |
 | --- | --- |
-| `v0.1.0` | 首个 Rust 实现，保留早期一键熄屏交互 |
-| `v0.2.0` | 重构设备与恢复链路、并行 DDC/WMI、完善设置页和主题 |
-| `v0.3.0` | 普通亮屏增加写入成功后的提前显示，后台继续回读确认 |
-| `v0.4.0` | 逐屏选择、两套键鼠单双击触发、黑屏手势亮屏，以及 HDR/WMI 恢复修复 |
+| **`v1.0.0`** | 正式定名 **ShyDisplay** 的首个全功能正式版本：WinUI 3 风格左侧 `NavigationView` 与抗锯齿矢量图标体系（Fluent / 经典双风格、自动跟随系统主题色）、Quick Settings 风格零闪烁单缓冲托盘与内联快捷条、内置四档预设、自定义主亮度 VCP 码、HDR SDR 白级、自动化与前台应用规则、局域网 `--UDP`、Gamma 软件压暗、环境光调光（ALS/Yocto）、可选 SHA-256 校验静默自动更新、隐藏设置窗闲置自动释放与按需重建、中英双语、Twinkle Tray 导入与逐屏诊断。 |
+| `v0.4.0` | 逐屏选择、全局/桌面双轨键鼠单双击触发、黑屏手势亮屏及 HDR/WMI 恢复修复。 |
+| `v0.3.0` | 写入完成提前撤窗、后台精确回读、浅深/系统主题与开机静默启动。 |
+| `v0.2.0` | 完整 Rust/Win32 重构、多屏并行 DDC/WMI 与持久化恢复日志。 |
+| `v0.1.0` | 首个 Rust 一键熄屏原型实现。 |
 
-仓库每个版本保留一个发布提交，`v0.3.0 → v0.4.0` 只有一个新增提交。二进制由 [GitHub Releases](https://github.com/shiranzby/screen-toggle/releases) 分发，验证范围与已知限制见 [VALIDATION](docs/VALIDATION.md)。
+---
 
-作者：[shiranzby](https://github.com/shiranzby)。采用 [MIT License](LICENSE)。
+## 许可与致谢
+
+- 作者：[shiranzby](https://github.com/shiranzby)，基于 [MIT License](LICENSE) 开源。
+- 第三方许可原文内置于应用「关于 → 第三方许可」及 `licenses/` 目录：[Twinkle Tray (MIT)](licenses/TwinkleTray-MIT.txt)、[SunCalc (BSD-2-Clause)](licenses/SunCalc-BSD-2-Clause.txt)。

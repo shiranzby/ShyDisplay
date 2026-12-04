@@ -1,16 +1,15 @@
 """Merged startup, manual launch, scrollbar-free scrolling and quiet About.
 
-Uses the real UI/native registry code with isolated data and a private Run branch.
-No user Run key, login session, hardware brightness or system sound is changed.
+Exercises the UI and replay startup command with an isolated profile.
 """
 import argparse
 import ctypes as C
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
-import winreg
 import test_windows_ui as ui
 
 
@@ -25,14 +24,12 @@ def main():
         'hotkey':{'modifiers':3,'key':120},'close_action':'hide'}),encoding='utf-8')
     result={'sha256':hashlib.sha256(Path(exe).read_bytes()).hexdigest(),'pass':False,'cases':[],
             'dispatch':'bounded BM_CLICK / Windows messages; actual subprocess startup command',
-            'registry':'private HKCU/Software/ScreenOffGuard/Tests branch'}
+            'autostart_backend':'isolated command file'}
     d=ui.Driver(exe,out,result)
     ui.u.GetWindowLongPtrW.argtypes=[ui.W.HWND,C.c_int];ui.u.GetWindowLongPtrW.restype=C.c_ssize_t
     ui.u.IsWindowEnabled.argtypes=[ui.W.HWND]
     command=lambda ident:ui.message(d.ctl(ident),0xf5)
-    def current_run():
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,d.registry_key) as key:
-            return winreg.QueryValueEx(key,'ScreenOffGuardRust')[0]
+    startup_command=data/'autostart-command.txt'
     def attach_started(process):
         d.process=process;d.pid=process.pid
         d.owner=ui.until(lambda:next((h for h,c in ui.windows(d.pid) if c.startswith('SOGController')),None))
@@ -45,11 +42,11 @@ def main():
         title=ui.window_text(ui.control(d.pid,dialog,10))
         body=ui.window_text(ui.control(d.pid,dialog,11))
         version=(Path(__file__).resolve().parents[1]/'VERSION').read_text(encoding='utf-8').strip()
-        assert title=='一键熄屏 · Rust '+version
+        assert title=='ShyDisplay · Rust '+version
         assert all(word in body for word in ['Rust','DDC/CI','WMI','黑窗','恢复'])
         assert not any(word in body for word in ['Fluent','WinUI','风格'])
         assert 'shiranzby' in ui.window_text(ui.control(d.pid,dialog,12))
-        assert ui.window_text(ui.control(d.pid,dialog,13))=='github.com/shiranzby/screen-toggle'
+        assert ui.window_text(ui.control(d.pid,dialog,13))=='github.com/shiranzby/ShyDisplay'
         d.shot(name,dialog)
         return dialog
     try:
@@ -60,14 +57,15 @@ def main():
         command(2051);d.wait_saved('autostart',True)
         stored=json.loads((data/'settings.json').read_text(encoding='utf-8'))
         assert 'silent_start' not in stored
-        registered=ui.until(lambda:current_run() if '--silent' in current_run() else None)
-        assert registered.startswith('"'+exe+'"') and str(data) in registered and '--ui-test' in registered
+        registered=startup_command.read_text(encoding='utf-8')
+        assert registered.startswith('"'+exe+'"') and str(data) in registered and registered.endswith('--ui-test --silent')
         result['startup_command']=registered
         d.shot('merged-startup-panel')
         d.quit();assert d.process.returncode==0
 
         # Launch exactly the registered startup string, including its private profile.
-        attach_started(subprocess.Popen(registered))
+        test_env = {**os.environ, 'SOG_TEST_NO_SHELL_TRAY': '1'}
+        attach_started(subprocess.Popen(registered, env=test_env))
         assert not d.hwnd, 'Autostart opened a settings panel'
         ui.message(d.owner,0x111,1003)  # About from the silent tray controller
         tray_about=ui.until(lambda:next((h for h,c in ui.windows(d.pid) if c=='SOGRustAbout'),None))
@@ -75,7 +73,7 @@ def main():
         ui.message(tray_about,0x10)
         ui.until(lambda:not ui.u.IsWindow(tray_about))
         pid=d.pid
-        assert subprocess.run(registered,timeout=10).returncode==0
+        assert subprocess.run(registered,timeout=10,env=test_env).returncode==0
         assert not any(c=='SOGRustSettings' for h,c in ui.windows(pid)), 'Repeated silent launch revealed the panel'
         assert subprocess.run([exe,'--ui-test','--data-dir',str(data)],timeout=10).returncode==0
         d.hwnd=ui.until(lambda:next((h for h,c in ui.windows(pid) if c=='SOGRustSettings'),None))
@@ -133,9 +131,7 @@ def main():
         result['cases'].append({'case':'quiet_about_content_ok_escape_close_and_resource_release','pass':True,'gdi_before':gdi_before,'gdi_after':gdi_after,
                                 'sound_evidence':'About uses a custom window, not MessageBox/MessageBeep; audio loopback not recorded'})
         command(2051);d.wait_saved('autostart',False)
-        try:current_run()
-        except FileNotFoundError:pass
-        else:raise AssertionError('Disabling autostart left its private Run value')
+        assert not startup_command.exists(), 'Disabling autostart left its command file'
         result['pass']=True
     except Exception as error:
         result['error']=str(error)

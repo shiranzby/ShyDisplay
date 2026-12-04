@@ -350,50 +350,6 @@ fn process(hwnd: HWND) -> u32 {
     pid
 }
 
-/// An explanatory status only. Gesture admission always performs its own
-/// positive ownership/hit checks, even if this enumeration fails or changes.
-pub fn compatibility_note() -> Option<&'static str> {
-    struct State {
-        shell_pid: u32,
-        custom_canvas: bool,
-    }
-    unsafe extern "system" fn child(hwnd: HWND, data: LPARAM) -> BOOL {
-        if class_name(hwnd) == "SysListView32" && IsWindowVisible(hwnd).as_bool() {
-            let foreign = process(hwnd) != (*(data.0 as *const State)).shell_pid;
-            if foreign
-                && GetParent(hwnd)
-                    .ok()
-                    .is_some_and(|parent| class_name(parent) == "SHELLDLL_DefView")
-            {
-                (*(data.0 as *mut State)).custom_canvas = true;
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-    unsafe extern "system" fn top(hwnd: HWND, data: LPARAM) -> BOOL {
-        if matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
-            && process(hwnd) == (*(data.0 as *const State)).shell_pid
-        {
-            let _ = EnumChildWindows(hwnd, Some(child), data);
-        }
-        BOOL::from(!(*(data.0 as *const State)).custom_canvas)
-    }
-    unsafe {
-        let mut state = State {
-            shell_pid: process(GetShellWindow()),
-            custom_canvas: false,
-        };
-        if state.shell_pid == 0 {
-            return Some("未能确认 Windows 桌面；鼠标触发暂停，键盘热键仍可用");
-        }
-        let _ = EnumWindows(Some(top), LPARAM((&mut state as *mut State) as isize));
-        state
-            .custom_canvas
-            .then_some("检测到桌面整理软件，无法确认抽屉边界时暂停鼠标触发；键盘热键仍可用")
-    }
-}
-
 fn own_overlay(hwnd: HWND) -> bool {
     class_name(hwnd) == "SOGRustOverlay" && process(hwnd) == unsafe { GetCurrentProcessId() }
 }
@@ -579,10 +535,15 @@ impl RpcDeadline {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         // Serialize cancellation with guard teardown, so a late
-                        // timeout can never cancel the next point's RPC.
+                        // timeout can never cancel the next point's RPC. Keep
+                        // nudging until the guard clears `active` so a COM call
+                        // started right after SendMessageTimeoutW is also cancelled.
                         let _ = unsafe { CoCancelCall(thread_id, 0) };
                         state.cancelled = sequence;
-                        state.active = None;
+                        state = changed
+                            .wait_timeout(state, Duration::from_millis(20))
+                            .unwrap()
+                            .0;
                     } else {
                         state = changed.wait_timeout(state, left).unwrap().0;
                     }
@@ -725,12 +686,18 @@ impl DesktopHitTest {
                 )
                 .ok()?;
             }
-            if raw.is_null() {
+            if raw.is_null() || !guard.within_deadline() {
                 return None;
             }
             let accessible = IAccessible::from_raw(raw);
             let role = exact_i32(&accessible.get_accRole(&VARIANT::from(0i32)).ok()?);
+            if !guard.within_deadline() {
+                return None;
+            }
             let count = accessible.accChildCount().ok();
+            if !guard.within_deadline() {
+                return None;
+            }
             let mut native_count = 0usize;
             if SendMessageTimeoutW(
                 hwnd,
@@ -742,6 +709,7 @@ impl DesktopHitTest {
                 Some(&mut native_count),
             )
             .0 == 0
+                || !guard.within_deadline()
             {
                 return None;
             }

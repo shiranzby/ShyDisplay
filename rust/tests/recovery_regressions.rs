@@ -55,6 +55,7 @@ impl Backend for HdrDisplay {
                     } else {
                         Kind::External
                     },
+                    access: Default::default(),
                     min: 0,
                     max: if id.starts_with("hdr:") { 1 } else { 100 },
                     value,
