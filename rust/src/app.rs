@@ -2,7 +2,7 @@
 use crate::{
     about as about_window, automation_editor, diagnostics_editor, display_editor, display_identify,
     display_picker::DisplayScope,
-    idle_environment, import_editor,
+    editor_ui, idle_environment, import_editor,
     local_cli::{self, LocalCliArgs, LocalIntent, LocalOperation, LocalPresentation, LocalRequest},
     local_transport, osd, panel as p, preset_editor, profile_editor, sdr_editor, theme, tray_popup,
     tray_wheel, vcp_editor, vcp_hotkey_editor, vcp_worker,
@@ -6233,15 +6233,56 @@ pub(crate) fn display_brightness_id(display: &sog::native::DisplayInfo) -> Optio
     }
 }
 
+fn editor_devices(s: &App) -> Vec<(String, String, Option<u32>)> {
+    let locale = i18n::resolve(s.saved.language);
+    s.displays
+        .iter()
+        .filter_map(|display| {
+            let id = display_brightness_id(display)?;
+            let custom = s
+                .saved
+                .display_preference_for(&display.id)
+                .or_else(|| s.saved.display_preference_for(&id))
+                .map(|preference| preference.name.as_str())
+                .filter(|name| !name.trim().is_empty());
+            let label = editor_ui::display_friendly_name(
+                &display.name,
+                &display.source,
+                display.internal,
+                custom,
+                locale,
+            );
+            let percent = s
+                .tray_contents
+                .as_ref()
+                .and_then(|contents| {
+                    contents
+                        .displays
+                        .iter()
+                        .find(|entry| entry.id.eq_ignore_ascii_case(&id))
+                        .map(|entry| entry.percent)
+                })
+                .or_else(|| {
+                    s.brightness_state
+                        .confirmed_percent
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(&id))
+                        .map(|(_, value)| *value)
+                });
+            Some((id, label, percent))
+        })
+        .collect()
+}
+
 unsafe fn show_preset_editor() {
     cancel_capture();
-    let Some((panel, existing, dir, displays, cfg, test)) = state(|s| {
+    let Some((panel, existing, dir, devices, cfg, test)) = state(|s| {
         (!s.exiting).then(|| {
             (
                 s.settings,
                 s.preset_editor,
                 s.opts.dir.clone(),
-                s.displays.clone(),
+                editor_devices(s),
                 s.saved.clone(),
                 s.opts.test,
             )
@@ -6259,23 +6300,6 @@ unsafe fn show_preset_editor() {
     if !IsWindow(panel).as_bool() || !IsWindowEnabled(panel).as_bool() {
         return;
     }
-    let devices = displays
-        .iter()
-        .filter_map(|display| {
-            let id = display_brightness_id(display)?;
-            let name = cfg
-                .display_preference_for(&display.id)
-                .map(|preference| preference.name.as_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or(&display.name);
-            let source = display
-                .source
-                .rsplit('\\')
-                .next()
-                .unwrap_or(&display.source);
-            Some((id, format!("{name} · {source}")))
-        })
-        .collect();
     let colors = theme::palette_for(
         p::effective_dark(panel).unwrap_or(false),
         cfg.interface_style,
@@ -6343,12 +6367,13 @@ pub(crate) fn preset_editor_closed(hwnd: HWND) {
 
 unsafe fn show_app_profiles() {
     cancel_capture();
-    let Some((dir, panel, existing, style, desired, test)) = state(|s| {
+    let Some((dir, panel, existing, devices, style, desired, test)) = state(|s| {
         (!s.exiting).then(|| {
             (
                 s.opts.dir.clone(),
                 s.settings,
                 s.profile_editor,
+                editor_devices(s),
                 s.saved.interface_style,
                 s.desired,
                 s.opts.test,
@@ -6368,7 +6393,7 @@ unsafe fn show_app_profiles() {
         return;
     }
     let colors = theme::palette_for(p::effective_dark(panel).unwrap_or(desired), style, test);
-    match profile_editor::show(panel, dir, colors, !test) {
+    match profile_editor::show(panel, dir, devices, colors, !test) {
         Ok(hwnd) => {
             state(|s| s.profile_editor = hwnd);
         }
@@ -7205,12 +7230,13 @@ fn set_display_setting<T>(
 
 unsafe fn show_automation_rules() {
     cancel_capture();
-    let Some((dir, panel, existing, style, test)) = state(|s| {
+    let Some((dir, panel, existing, devices, style, test)) = state(|s| {
         (!s.exiting).then(|| {
             (
                 s.opts.dir.clone(),
                 s.settings,
                 s.automation_editor,
+                editor_devices(s),
                 s.saved.interface_style,
                 s.opts.test,
             )
@@ -7243,7 +7269,7 @@ unsafe fn show_automation_rules() {
         }
     };
     let colors = theme::palette_for(p::effective_dark(panel).unwrap_or(false), style, test);
-    match automation_editor::show(panel, dir, rules, &presets, colors, !test) {
+    match automation_editor::show(panel, dir, rules, &presets, devices, colors, !test) {
         Ok(hwnd) => {
             state(|s| s.automation_editor = hwnd);
         }

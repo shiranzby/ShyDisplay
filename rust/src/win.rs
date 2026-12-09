@@ -172,7 +172,12 @@ impl Drop for WindowRedrawBatch {
         if self.resume {
             unsafe {
                 SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
-                let _ = RedrawWindow(self.hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                let _ = RedrawWindow(
+                    self.hwnd,
+                    None,
+                    None,
+                    RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
             }
         }
     }

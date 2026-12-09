@@ -1,13 +1,14 @@
 use crate::{
+    antialias::FluentIcon,
     app,
-    editor_ui::{self, ButtonKind},
+    editor_ui::{self, ButtonKind, ListRow, SectionHeader},
     panel,
     theme::Palette,
     win::*,
 };
 use sog::{
     config::SystemTheme,
-    i18n::t,
+    i18n::{self, t, tr, Locale},
     preset::{self, BrightnessPreset},
 };
 use std::{
@@ -25,7 +26,10 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         UI::{
-            Controls::{SetWindowTheme, EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
+            Controls::{
+                DRAWITEMSTRUCT, EM_SETLIMITTEXT, MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR,
+                NM_CUSTOMDRAW,
+            },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
             WindowsAndMessaging::*,
@@ -38,12 +42,10 @@ const NEW: i32 = 372;
 const NAME: i32 = 373;
 const ENABLED: i32 = 374;
 const DISPLAYS: i32 = 375;
-const DEVICE_ID: i32 = 376;
 const LEVEL: i32 = 377;
 const STATUS: i32 = 378;
 const REMOVE: i32 = 379;
 const SYSTEM_THEME: i32 = 380;
-const LBL_PRESET: i32 = 381;
 const LBL_NAME: i32 = 382;
 const LBL_THEME: i32 = 383;
 const LBL_DISPLAY: i32 = 384;
@@ -53,38 +55,59 @@ const LBL_TITLE: i32 = 387;
 const LBL_SUBTITLE: i32 = 388;
 const LBL_UNIFORM: i32 = 389;
 const UNIFORM_LEVEL: i32 = 390;
-const LBL_UNIFORM_HINT: i32 = 391;
-const ALL_CONTROLS: [i32; 23] = [
+const LBL_UNIFORM_PCT: i32 = 391;
+const READ_CURRENT: i32 = 392;
+const LBL_OVERRIDES: i32 = 393;
+
+const ALL_CONTROLS: [i32; 21] = [
     LBL_TITLE,
     LBL_SUBTITLE,
-    LBL_PRESET,
     LBL_NAME,
     LBL_THEME,
     LBL_UNIFORM,
     UNIFORM_LEVEL,
-    LBL_UNIFORM_HINT,
+    LBL_UNIFORM_PCT,
+    READ_CURRENT,
     LBL_DISPLAY,
     LBL_LEVEL,
     LBL_LEVEL_HINT,
+    LBL_OVERRIDES,
     PRESETS,
     NEW,
+    REMOVE,
     NAME,
     ENABLED,
     SYSTEM_THEME,
     DISPLAYS,
-    DEVICE_ID,
     LEVEL,
     STATUS,
-    REMOVE,
-    IDOK.0,
-    IDCANCEL.0,
 ];
 const SYSTEM_THEMES: [Option<SystemTheme>; 3] =
     [None, Some(SystemTheme::Light), Some(SystemTheme::Dark)];
 const TIMER_IO: usize = 1;
+const DM_GETDEFID: u32 = WM_USER;
+const DC_HASDEFID: usize = 0x534B;
 const COMBO: WINDOW_STYLE = WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0);
 const STATIC_LITERAL: WINDOW_STYLE = WINDOW_STYLE(0x80); // SS_NOPREFIX
 const STATIC_CENTER: WINDOW_STYLE = WINDOW_STYLE(0x280); // SS_CENTERIMAGE | SS_NOPREFIX
+const STATIC_STATUS: WINDOW_STYLE = WINDOW_STYLE(0x4280); // SS_ENDELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX
+const LIST_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_TABSTOP.0
+        | WS_VSCROLL.0
+        | LBS_OWNERDRAWFIXED as u32
+        | LBS_HASSTRINGS as u32
+        | LBS_NOTIFY as u32
+        | LBS_NOINTEGRALHEIGHT as u32,
+);
+const WINDOW_STYLE_FLAGS: WINDOW_STYLE = WINDOW_STYLE(
+    WS_POPUP.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_THICKFRAME.0
+        | WS_MAXIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
+const WINDOW_EX_FLAGS: WINDOW_EX_STYLE = WS_EX_CONTROLPARENT;
 
 #[derive(Clone)]
 struct Draft {
@@ -127,7 +150,13 @@ impl Draft {
                 .parse::<u32>()
                 .ok()
                 .filter(|level| *level <= 100)
-                .ok_or_else(|| "全部屏幕亮度须为 0–100。".to_string())?;
+                .ok_or_else(|| {
+                    t(
+                        "全部屏幕亮度须为 0–100。",
+                        "All-display brightness must be between 0 and 100.",
+                    )
+                    .to_string()
+                })?;
             Some(value)
         };
         let mut values = BTreeMap::new();
@@ -140,7 +169,13 @@ impl Draft {
                 .parse::<u32>()
                 .ok()
                 .filter(|level| *level <= 100)
-                .ok_or_else(|| format!("显示器亮度须为 0–100。请检查 {id}"))?;
+                .ok_or_else(|| {
+                    if i18n::current() == Locale::En {
+                        format!("Display brightness must be 0–100. Check {id}.")
+                    } else {
+                        format!("显示器亮度须为 0–100。请检查 {id}")
+                    }
+                })?;
             values.insert(id.clone(), level);
         }
         if self.enabled
@@ -148,7 +183,11 @@ impl Draft {
             && values.is_empty()
             && self.system_theme.is_none()
         {
-            return Err("请设置全部屏幕亮度、逐屏亮度，或选择 Windows 模式。".into());
+            return Err(t(
+                "请设置全部屏幕亮度、逐屏亮度，或选择 Windows 外观。",
+                "Set an all-display level, a per-display level, or a Windows mode.",
+            )
+            .into());
         }
         Ok(BrightnessPreset {
             id: self.id.clone(),
@@ -159,6 +198,107 @@ impl Draft {
             system_theme: self.system_theme,
         })
     }
+}
+
+fn system_theme_choice_label(theme: Option<SystemTheme>, locale: Locale) -> &'static str {
+    match theme {
+        None => tr(locale, "保持当前", "Keep current"),
+        Some(SystemTheme::Light) => tr(locale, "浅色模式", "Light mode"),
+        Some(SystemTheme::Dark) => tr(locale, "深色模式", "Dark mode"),
+    }
+}
+
+fn preset_row_summary(draft: &Draft, locale: Locale) -> String {
+    let mut parts = Vec::new();
+    let uniform = draft.uniform_level.trim();
+    let override_count = draft
+        .levels
+        .values()
+        .filter(|value| !value.trim().is_empty())
+        .count();
+    if !uniform.is_empty() {
+        parts.push(match locale {
+            Locale::Zh => format!("全部 {uniform}%"),
+            Locale::En => format!("All {uniform}%"),
+        });
+    }
+    if override_count > 0 {
+        if uniform.is_empty() && override_count == 1 {
+            if let Some(level) = draft.levels.values().find(|value| !value.trim().is_empty()) {
+                let level = level.trim();
+                parts.push(match locale {
+                    Locale::Zh => format!("1 屏独立 {level}%"),
+                    Locale::En => format!("1 display · {level}%"),
+                });
+            }
+        } else {
+            parts.push(match locale {
+                Locale::Zh => format!("{override_count} 屏独立"),
+                Locale::En => format!("{override_count} custom"),
+            });
+        }
+    }
+    if let Some(theme) = draft.system_theme {
+        let only = parts.is_empty();
+        let label = match (theme, only, locale) {
+            (SystemTheme::Light, true, Locale::Zh) => "仅 Windows 浅色",
+            (SystemTheme::Dark, true, Locale::Zh) => "仅 Windows 深色",
+            (SystemTheme::Light, false, Locale::Zh) => "浅色模式",
+            (SystemTheme::Dark, false, Locale::Zh) => "深色模式",
+            (SystemTheme::Light, true, Locale::En) => "Windows Light only",
+            (SystemTheme::Dark, true, Locale::En) => "Windows Dark only",
+            (SystemTheme::Light, false, Locale::En) => "Light mode",
+            (SystemTheme::Dark, false, Locale::En) => "Dark mode",
+        };
+        parts.push(label.to_string());
+    }
+    if parts.is_empty() {
+        tr(locale, "未配置目标", "No targets set").to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn overrides_summary(
+    draft: &Draft,
+    devices: &[(String, String, Option<u32>)],
+    locale: Locale,
+) -> String {
+    let mut entries = Vec::new();
+    for (id, level) in &draft.levels {
+        let level = level.trim();
+        if level.is_empty() {
+            continue;
+        }
+        let label = devices
+            .iter()
+            .find(|(online_id, _, _)| online_id.eq_ignore_ascii_case(id))
+            .map(|(_, friendly, _)| friendly.as_str())
+            .unwrap_or_else(|| id.rsplit('\\').next().unwrap_or(id));
+        entries.push(format!("{label} {level}%"));
+    }
+    if entries.is_empty() {
+        tr(
+            locale,
+            "未单独覆盖，将使用全部屏幕亮度。",
+            "No per-display overrides; using the all-display level.",
+        )
+        .to_string()
+    } else {
+        match locale {
+            Locale::Zh => format!("已单独配置：{}", entries.join(" · ")),
+            Locale::En => format!("Overrides: {}", entries.join(" · ")),
+        }
+    }
+}
+
+fn build_all_presets(drafts: &[Draft]) -> Result<Vec<BrightnessPreset>, (usize, String)> {
+    let mut records = Vec::with_capacity(drafts.len());
+    for (index, draft) in drafts.iter().enumerate() {
+        let record = draft.preset().map_err(|err| (index, err))?;
+        records.push(record);
+    }
+    Ok(records)
 }
 
 #[derive(Default)]
@@ -185,10 +325,12 @@ struct Editor {
     owner: HWND,
     focus: HWND,
     dir: PathBuf,
-    devices: Vec<(String, String)>,
+    devices: Vec<(String, String, Option<u32>)>,
     palette: Palette,
     background: HBRUSH,
     surface: HBRUSH,
+    control_brush: HBRUSH,
+    footer_brush: HBRUSH,
     dpi: Cell<u32>,
     font: Cell<HFONT>,
     title_font: Cell<HFONT>,
@@ -206,6 +348,8 @@ impl Drop for Editor {
         unsafe {
             let _ = DeleteObject(self.background);
             let _ = DeleteObject(self.surface);
+            let _ = DeleteObject(self.control_brush);
+            let _ = DeleteObject(self.footer_brush);
             let _ = DeleteObject(self.font.get());
             let _ = DeleteObject(self.title_font.get());
             let _ = DeleteObject(self.section_font.get());
@@ -243,22 +387,26 @@ unsafe fn status(hwnd: HWND, message: &str) {
 }
 
 fn scale_px(value: i32, dpi: u32) -> i32 {
-    (i64::from(value) * i64::from(dpi) / 96) as i32
+    editor_ui::scale(value, dpi)
 }
 
 pub(crate) unsafe fn show(
     owner: HWND,
     dir: PathBuf,
-    devices: Vec<(String, String)>,
+    devices: Vec<(String, String, Option<u32>)>,
     palette: Palette,
     test: bool,
 ) -> Result<HWND, String> {
     let mut ids = BTreeSet::new();
     if devices
         .iter()
-        .any(|(id, _)| id.is_empty() || !ids.insert(id.to_ascii_lowercase()))
+        .any(|(id, _, _)| id.is_empty() || !ids.insert(id.to_ascii_lowercase()))
     {
-        return Err("可调光显示器身份有误，请刷新显示器后重试。".into());
+        return Err(t(
+            "可调光显示器身份有误，请刷新显示器后重试。",
+            "Invalid display identities. Refresh displays and try again.",
+        )
+        .into());
     }
     let work = match panel::test_workarea(test)? {
         Some(area) => area,
@@ -266,18 +414,20 @@ pub(crate) unsafe fn show(
     };
     let dpi = GetDpiForWindow(owner).max(96);
     let scale = |value| scale_px(value, dpi);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-    // 双卡片 + 底部状态与操作区；最小高度保证卡片、状态栏和按钮不重叠。
     let (width, height) = fit_window_size(
-        (scale(640), scale(542)),
-        (scale(480), scale(516)),
+        (scale(740), scale(520)),
+        (scale(600), scale(460)),
         work,
-        style,
-        ex_style,
+        WINDOW_STYLE_FLAGS,
+        WINDOW_EX_FLAGS,
         dpi,
     )
-    .ok_or("当前显示区域过小，无法打开亮度预设。")?;
+    .ok_or_else(|| {
+        t(
+            "当前显示区域过小，无法打开亮度预设。",
+            "Display work area is too small to open Brightness Presets.",
+        )
+    })?;
     register("SOGRustPresetEditor", Some(proc), HBRUSH::default())?;
     let state = Rc::new(Editor {
         owner,
@@ -287,6 +437,8 @@ pub(crate) unsafe fn show(
         palette,
         background: CreateSolidBrush(palette.bg),
         surface: CreateSolidBrush(palette.surface),
+        control_brush: CreateSolidBrush(editor_ui::edit_bg(palette)),
+        footer_brush: CreateSolidBrush(editor_ui::footer_bg(palette)),
         dpi: Cell::new(dpi),
         font: Cell::new(font(scale(14), 400)),
         title_font: Cell::new(font(scale(20), 600)),
@@ -299,10 +451,10 @@ pub(crate) unsafe fn show(
         closing: Cell::new(false),
     });
     let hwnd = CreateWindowExW(
-        ex_style,
+        WINDOW_EX_FLAGS,
         w!("SOGRustPresetEditor"),
         PCWSTR(wide(t("管理亮度预设", "Brightness Presets")).as_ptr()),
-        style,
+        WINDOW_STYLE_FLAGS,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,
         width,
@@ -351,109 +503,144 @@ pub(crate) unsafe fn show(
         }
     }
     if state.closing.get() {
-        Err("亮度预设窗口已关闭。".into())
+        Err(t(
+            "亮度预设窗口已关闭。",
+            "Brightness Presets window was closed.",
+        )
+        .into())
     } else {
         Ok(hwnd)
     }
 }
 
-fn card_geometry(client: RECT, dpi: u32) -> ([RECT; 2], [(RECT, &'static str); 2], i32) {
+fn card_geometry(client: RECT, dpi: u32) -> ([RECT; 2], [SectionHeader<'static>; 2], i32) {
     let s = |v| scale_px(v, dpi);
     let pad = s(20);
-    let card_w = (client.right - pad * 2).max(1);
-    let card1 = rect(pad, s(74), card_w, s(166));
-    let card2 = rect(pad, s(252), card_w, s(184));
+    let top = s(72);
+    let footer_y = (client.bottom - s(58)).max(top + s(240));
+    let card_h = (footer_y - s(14) - top).max(s(220));
+    let avail_w = (client.right - pad * 2).max(s(400));
+    let left_w = s(250).min((avail_w * 38 / 100).max(s(200)));
+    let gap = s(14);
+    let left_card = rect(pad, top, left_w, card_h);
+    let right_x = left_card.right + gap;
+    let right_w = (client.right - pad - right_x).max(s(240));
+    let right_card = rect(right_x, top, right_w, card_h);
     let headers = [
-        (
-            rect(pad + s(16), card1.top + s(12), card_w - s(32), s(20)),
-            t("基本属性", "Preset details"),
-        ),
-        (
-            rect(pad + s(16), card2.top + s(12), card_w - s(32), s(20)),
-            t("亮度目标", "Brightness targets"),
-        ),
+        SectionHeader {
+            area: rect(left_card.left + s(14), top + s(12), left_w - s(28), s(22)),
+            title: t("预设列表", "Presets"),
+            icon: Some(FluentIcon::PictureSliders),
+        },
+        SectionHeader {
+            area: rect(right_card.left + s(16), top + s(12), right_w - s(32), s(22)),
+            title: t("预设详情", "Preset details"),
+            icon: Some(FluentIcon::Display),
+        },
     ];
-    let divider_y = (client.bottom - s(88)).max(card2.bottom + s(6));
-    ([card1, card2], headers, divider_y)
+    ([left_card, right_card], headers, footer_y)
 }
 
 unsafe fn layout(hwnd: HWND, state: &Editor) {
     let mut client = RECT::default();
-    if GetClientRect(hwnd, &mut client).is_err() {
+    if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
         return;
     }
     let dpi = state.dpi.get();
     let s = |value| scale_px(value, dpi);
     let pad = s(20);
-    let inner_left = pad + s(16);
-    let inner_right = client.right - pad - s(16);
-    let label_w = s(98);
-    let field = inner_left + label_w + s(8);
-    let field_w = (inner_right - field).max(1);
-    let action_w = s(96);
-    let split_w = (field_w - action_w - s(10)).max(1);
-    let ([card1, card2], _, divider_y) = card_geometry(client, dpi);
-    let footer_btn_y = client.bottom - s(48);
+    let ([left_card, right_card], _, footer_y) = card_geometry(client, dpi);
+
+    // Left card: owner-drawn presets list + bottom New/Delete toolbar
+    let l_inner = s(12);
+    let l_x = left_card.left + l_inner;
+    let l_w = (left_card.right - left_card.left - l_inner * 2).max(1);
+    let tool_h = s(32);
+    let tool_y = left_card.bottom - s(12) - tool_h;
+    let list_top = left_card.top + s(40);
+    let list_h = (tool_y - s(10) - list_top).max(s(64));
+    let btn_gap = s(8);
+    let half_w = (l_w - btn_gap) / 2;
+
+    // Right card: 5 tidy form rows + overrides summary
+    let r_left = right_card.left + s(16);
+    let r_right = right_card.right - s(16);
+    let label_w = s(96).min(((r_right - r_left) * 28 / 100).max(s(82)));
+    let field_x = r_left + label_w + s(10);
+    let field_w = (r_right - field_x).max(s(140));
+    let row_h = s(32);
+    let row_step = s(44);
+    let y0 = right_card.top + s(44);
+    let r1 = y0;
+    let r2 = y0 + row_step;
+    let r3 = y0 + row_step * 2;
+    let r4 = y0 + row_step * 3;
+    let r5 = y0 + row_step * 4;
+    let r6 = r5 + row_h + s(12);
+
+    let check_w = s(72);
+    let name_w = (field_w - check_w - s(10)).max(s(80));
+    let num_w = s(64);
+    let pct_w = s(20);
+    let read_x = field_x + num_w + pct_w + s(8);
+    let read_w = (r_right - read_x).clamp(s(92), s(148));
+    let level_hint_x = field_x + num_w + s(8);
+    let level_hint_w = (r_right - level_hint_x).max(1);
+    let overrides_h = (right_card.bottom - s(12) - r6).max(s(32));
+
+    // Tinted footer bar: status on left, Save + Close on right
     let btn_h = s(34);
     let btn_w = s(104);
-    let right = client.right - pad;
-    let row_h = s(28);
-
-    let r1 = card1.top + s(40);
-    let r2 = card1.top + s(80);
-    let r3 = card1.top + s(120);
-    let d0 = card2.top + s(40);
-    let d1 = card2.top + s(80);
-    let d2 = card2.top + s(114);
-    let d3 = card2.top + s(142);
+    let footer_btn_y = footer_y + ((client.bottom - footer_y - btn_h) / 2).max(s(10));
+    let right_edge = client.right - pad;
+    let close_x = right_edge - btn_w;
+    let save_x = close_x - s(10) - btn_w;
+    let status_w = (save_x - s(14) - pad).max(1);
 
     for (id, area) in [
         (
             LBL_TITLE,
-            rect(pad, s(14), (client.right - pad * 2).max(1), s(28)),
+            rect(pad, s(12), (client.right - pad * 2).max(1), s(28)),
         ),
         (
             LBL_SUBTITLE,
-            rect(pad, s(44), (client.right - pad * 2).max(1), s(20)),
+            rect(pad, s(42), (client.right - pad * 2).max(1), s(20)),
         ),
-        (LBL_PRESET, rect(inner_left, r1, label_w, row_h)),
-        (LBL_NAME, rect(inner_left, r2, label_w, row_h)),
-        (LBL_THEME, rect(inner_left, r3, label_w, row_h)),
-        (LBL_UNIFORM, rect(inner_left, d0, label_w, row_h)),
-        (LBL_DISPLAY, rect(inner_left, d1, label_w, row_h)),
-        (LBL_LEVEL, rect(inner_left, d3, label_w, row_h)),
-        (PRESETS, rect(field, r1, split_w, s(216))),
-        (NEW, rect(inner_right - action_w, r1, action_w, row_h)),
-        (NAME, rect(field, r2, split_w, row_h)),
-        (ENABLED, rect(inner_right - action_w, r2, action_w, row_h)),
-        (SYSTEM_THEME, rect(field, r3, field_w, s(144))),
-        (UNIFORM_LEVEL, rect(field, d0, s(74), row_h)),
+        (PRESETS, rect(l_x, list_top, l_w, list_h)),
+        (NEW, rect(l_x, tool_y, half_w.max(1), tool_h)),
         (
-            LBL_UNIFORM_HINT,
-            rect(field + s(84), d0, (field_w - s(84)).max(1), row_h),
-        ),
-        (DISPLAYS, rect(field, d1, field_w, s(192))),
-        (DEVICE_ID, rect(field, d2, field_w, s(22))),
-        (LEVEL, rect(field, d3, s(74), row_h)),
-        (
-            LBL_LEVEL_HINT,
-            rect(field + s(84), d3, (field_w - s(84)).max(1), row_h),
-        ),
-        (
-            STATUS,
+            REMOVE,
             rect(
-                pad,
-                divider_y + s(8),
-                (client.right - pad * 2).max(1),
-                (footer_btn_y - divider_y - s(12)).max(s(18)),
+                l_x + half_w + btn_gap,
+                tool_y,
+                (l_w - half_w - btn_gap).max(1),
+                tool_h,
             ),
         ),
-        (REMOVE, rect(pad, footer_btn_y, btn_w, btn_h)),
+        (LBL_NAME, rect(r_left, r1, label_w, row_h)),
+        (NAME, rect(field_x, r1, name_w, row_h)),
+        (ENABLED, rect(r_right - check_w, r1, check_w, row_h)),
+        (LBL_THEME, rect(r_left, r2, label_w, row_h)),
+        (SYSTEM_THEME, rect(field_x, r2, field_w, s(160))),
+        (LBL_UNIFORM, rect(r_left, r3, label_w, row_h)),
+        (UNIFORM_LEVEL, rect(field_x, r3, num_w, row_h)),
         (
-            IDOK.0,
-            rect(right - btn_w * 2 - s(10), footer_btn_y, btn_w, btn_h),
+            LBL_UNIFORM_PCT,
+            rect(field_x + num_w + s(4), r3, pct_w, row_h),
         ),
-        (IDCANCEL.0, rect(right - btn_w, footer_btn_y, btn_w, btn_h)),
+        (READ_CURRENT, rect(read_x, r3, read_w, row_h)),
+        (LBL_DISPLAY, rect(r_left, r4, label_w, row_h)),
+        (DISPLAYS, rect(field_x, r4, field_w, s(200))),
+        (LBL_LEVEL, rect(r_left, r5, label_w, row_h)),
+        (LEVEL, rect(field_x, r5, num_w, row_h)),
+        (LBL_LEVEL_HINT, rect(level_hint_x, r5, level_hint_w, row_h)),
+        (
+            LBL_OVERRIDES,
+            rect(r_left, r6, (r_right - r_left).max(1), overrides_h),
+        ),
+        (STATUS, rect(pad, footer_btn_y, status_w, btn_h)),
+        (IDOK.0, rect(save_x, footer_btn_y, btn_w, btn_h)),
+        (IDCANCEL.0, rect(close_x, footer_btn_y, btn_w, btn_h)),
     ] {
         let _ = MoveWindow(
             control(hwnd, id),
@@ -463,6 +650,23 @@ unsafe fn layout(hwnd: HWND, state: &Editor) {
             (area.bottom - area.top).max(1),
             false,
         );
+    }
+
+    let list = control(hwnd, PRESETS);
+    SendMessageW(list, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(s(46) as isize));
+    editor_ui::style_listbox(list, state.palette, dpi, true);
+    editor_ui::set_listbox_empty_text(
+        list,
+        t(
+            "暂无预设\n点击下方“新建”添加",
+            "No presets yet\nClick New below to add one",
+        ),
+        state.hint_font.get(),
+    );
+    for combo_id in [SYSTEM_THEME, DISPLAYS] {
+        let combo = control(hwnd, combo_id);
+        editor_ui::style_combo(combo, state.palette);
+        editor_ui::set_combo_height(combo, row_h);
     }
     for edit_id in [NAME, UNIFORM_LEVEL, LEVEL] {
         editor_ui::style_edit(
@@ -477,12 +681,13 @@ unsafe fn layout(hwnd: HWND, state: &Editor) {
         hwnd,
         None,
         None,
-        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
     );
 }
 
 unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
     let zero = rect(0, 0, 1, 1);
+    let locale = i18n::current();
     let add = |id, class: PCWSTR, caption, style| {
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -505,16 +710,6 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
             WPARAM(state.font.get().0 as usize),
             LPARAM(0),
         );
-        let theme_name = if state.palette.dark {
-            if class == w!("COMBOBOX") {
-                w!("DarkMode_CFD")
-            } else {
-                w!("DarkMode_Explorer")
-            }
-        } else {
-            w!("Explorer")
-        };
-        let _ = SetWindowTheme(window, theme_name, PCWSTR::null());
         Ok::<_, String>(window)
     };
     let title = add(
@@ -533,8 +728,8 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
         LBL_SUBTITLE,
         w!("STATIC"),
         t(
-            "保存逐屏目标亮度与 Windows 深浅模式，供托盘与规则一键应用。",
-            "Save per-display brightness levels and Windows light/dark mode.",
+            "保存逐屏目标亮度与 Windows 外观，供托盘菜单与自动化规则一键应用。",
+            "Save per-display brightness targets and Windows appearance for quick switching.",
         ),
         STATIC_LITERAL,
     )?;
@@ -544,18 +739,20 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
         WPARAM(state.hint_font.get().0 as usize),
         LPARAM(0),
     );
-    for (id, label) in [
-        (LBL_PRESET, t("当前预设", "Preset")),
-        (LBL_NAME, t("预设名称", "Name")),
-        (LBL_THEME, t("Windows 模式", "Windows mode")),
-        (LBL_UNIFORM, t("全部屏幕", "All displays")),
-        (LBL_DISPLAY, t("单独指定屏幕", "Override screen")),
-        (LBL_LEVEL, t("目标亮度", "Target level")),
-    ] {
-        add(id, w!("STATIC"), label, STATIC_CENTER)?;
-    }
-    add(PRESETS, w!("COMBOBOX"), "", COMBO)?;
+    add(PRESETS, w!("LISTBOX"), "", LIST_STYLE)?;
     add(NEW, w!("BUTTON"), t("新建", "New"), WS_TABSTOP)?;
+    add(REMOVE, w!("BUTTON"), t("删除", "Delete"), WS_TABSTOP)?;
+
+    for (id, label_text) in [
+        (LBL_NAME, t("预设名称", "Preset name")),
+        (LBL_THEME, t("Windows 外观", "Windows mode")),
+        (LBL_UNIFORM, t("全部屏幕亮度", "All displays")),
+        (LBL_DISPLAY, t("单独指定屏幕", "Per-display")),
+        (LBL_LEVEL, t("此屏目标亮度", "Display level")),
+    ] {
+        add(id, w!("STATIC"), label_text, STATIC_CENTER)?;
+    }
+
     let name = add(
         NAME,
         w!("EDIT"),
@@ -566,17 +763,15 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
     add(
         ENABLED,
         w!("BUTTON"),
-        t("启用", "Enabled"),
+        t("启用", "On"),
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
     )?;
     let system_theme = add(SYSTEM_THEME, w!("COMBOBOX"), "", COMBO)?;
     fill_combo(
         system_theme,
-        SYSTEM_THEMES.into_iter().map(|theme| {
-            theme
-                .map_or(t("保持当前", "Keep current"), SystemTheme::label)
-                .into()
-        }),
+        SYSTEM_THEMES
+            .into_iter()
+            .map(|theme| system_theme_choice_label(theme, locale).into()),
         Some(0),
     );
     let uniform_level = add(
@@ -586,34 +781,20 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
         WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER) as u32),
     )?;
     SendMessageW(uniform_level, EM_SETLIMITTEXT, WPARAM(3), LPARAM(0));
-    let uniform_hint = add(
-        LBL_UNIFORM_HINT,
-        w!("STATIC"),
-        t(
-            "%，作用于所有未单独指定的屏幕",
-            "%, default for all screens",
-        ),
-        STATIC_CENTER,
-    )?;
+    let uniform_pct = add(LBL_UNIFORM_PCT, w!("STATIC"), "%", STATIC_CENTER)?;
     SendMessageW(
-        uniform_hint,
+        uniform_pct,
         WM_SETFONT,
         WPARAM(state.hint_font.get().0 as usize),
         LPARAM(0),
     );
+    add(
+        READ_CURRENT,
+        w!("BUTTON"),
+        t("读取当前亮度", "Read current"),
+        WS_TABSTOP,
+    )?;
     add(DISPLAYS, w!("COMBOBOX"), "", COMBO)?;
-    let device_id = add(
-        DEVICE_ID,
-        w!("EDIT"),
-        "",
-        WS_TABSTOP | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
-    )?;
-    SendMessageW(
-        device_id,
-        WM_SETFONT,
-        WPARAM(state.hint_font.get().0 as usize),
-        LPARAM(0),
-    );
     let level = add(
         LEVEL,
         w!("EDIT"),
@@ -624,7 +805,7 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
     let level_hint = add(
         LBL_LEVEL_HINT,
         w!("STATIC"),
-        t("%，留空表示不调整此屏", "%, leave blank to skip"),
+        t("%，留空跟随全部屏幕", "%, blank uses all-display"),
         STATIC_CENTER,
     )?;
     SendMessageW(
@@ -633,28 +814,39 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
         WPARAM(state.hint_font.get().0 as usize),
         LPARAM(0),
     );
-    let status = add(STATUS, w!("STATIC"), "", STATIC_LITERAL)?;
+    let overrides = add(LBL_OVERRIDES, w!("STATIC"), "", STATIC_LITERAL)?;
+    SendMessageW(
+        overrides,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+    let status = add(STATUS, w!("STATIC"), "", STATIC_STATUS)?;
     SendMessageW(
         status,
         WM_SETFONT,
         WPARAM(state.hint_font.get().0 as usize),
         LPARAM(0),
     );
-    for (id, caption) in [
-        (REMOVE, t("删除预设", "Delete")),
-        (IDOK.0, t("保存", "Save")),
-        (IDCANCEL.0, t("关闭", "Close")),
-    ] {
-        add(id, w!("BUTTON"), caption, WS_TABSTOP)?;
-    }
+    add(
+        IDOK.0,
+        w!("BUTTON"),
+        t("保存", "Save"),
+        WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+    )?;
+    add(IDCANCEL.0, w!("BUTTON"), t("关闭", "Close"), WS_TABSTOP)?;
     Ok(())
 }
 
-/// Use the queue's full identity for online displays and keep offline identities visible.
-fn choices(devices: &[(String, String)], draft: &Draft) -> Vec<(String, String, bool)> {
+/// Use friendly labels for online displays and keep offline identities selectable.
+fn choices(
+    devices: &[(String, String, Option<u32>)],
+    draft: &Draft,
+) -> Vec<(String, String, bool)> {
+    let offline_prefix = t("离线", "Offline");
     let mut rows: Vec<_> = devices
         .iter()
-        .map(|(id, title)| (id.clone(), title.clone(), true))
+        .map(|(id, title, _)| (id.clone(), title.clone(), true))
         .collect();
     rows.extend(
         draft
@@ -663,9 +855,12 @@ fn choices(devices: &[(String, String)], draft: &Draft) -> Vec<(String, String, 
             .filter(|id| {
                 !devices
                     .iter()
-                    .any(|(online, _)| online.eq_ignore_ascii_case(id))
+                    .any(|(online, _, _)| online.eq_ignore_ascii_case(id))
             })
-            .map(|id| (id.clone(), format!("离线 · {id}"), false)),
+            .map(|id| {
+                let short = id.rsplit('\\').next().unwrap_or(id);
+                (id.clone(), format!("{offline_prefix} · {short}"), false)
+            }),
     );
     rows
 }
@@ -673,31 +868,6 @@ fn choices(devices: &[(String, String)], draft: &Draft) -> Vec<(String, String, 
 unsafe fn combo_selection(hwnd: HWND, id: i32) -> Option<usize> {
     let index = SendMessageW(control(hwnd, id), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
     usize::try_from(index).ok()
-}
-
-unsafe fn combo_matches(hwnd: HWND, labels: &[String]) -> bool {
-    let count = SendMessageW(hwnd, CB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
-    if count < 0 || count as usize != labels.len() {
-        return false;
-    }
-    for (index, expected) in labels.iter().enumerate() {
-        let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, WPARAM(index), LPARAM(0)).0;
-        if len < 0 {
-            return false;
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let got = SendMessageW(
-            hwnd,
-            CB_GETLBTEXT,
-            WPARAM(index),
-            LPARAM(buf.as_mut_ptr() as isize),
-        )
-        .0;
-        if got < 0 || String::from_utf16_lossy(&buf[..got as usize]) != *expected {
-            return false;
-        }
-    }
-    true
 }
 
 unsafe fn fill_combo(hwnd: HWND, labels: impl Iterator<Item = String>, selected: Option<usize>) {
@@ -715,11 +885,36 @@ unsafe fn fill_combo(hwnd: HWND, labels: impl Iterator<Item = String>, selected:
     }
 }
 
+unsafe fn sync_listbox(list: HWND, count: usize, selected: Option<usize>, titles: &[String]) {
+    let cur_count = SendMessageW(list, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
+    if cur_count < 0 || cur_count as usize != count {
+        SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        for title in titles {
+            SendMessageW(
+                list,
+                LB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(wide(title).as_ptr() as isize),
+            );
+        }
+    }
+    match selected {
+        Some(index) => {
+            SendMessageW(list, LB_SETCURSEL, WPARAM(index), LPARAM(0));
+        }
+        None => {
+            SendMessageW(list, LB_SETCURSEL, WPARAM(usize::MAX), LPARAM(0));
+        }
+    }
+    let _ = InvalidateRect(list, None, false);
+}
+
 unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
     state.rendering.set(true);
     let _redraw = WindowRedrawBatch::new(hwnd);
+    let locale = i18n::current();
     let (
-        labels,
+        titles,
         active,
         name,
         enabled,
@@ -729,16 +924,23 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
         device,
         level,
         online,
+        overrides_text,
         loaded,
     ) = {
         let mut view = state.view.borrow_mut();
-        let labels = view
+        let titles: Vec<String> = view
             .drafts
             .iter()
-            .map(|draft| draft.name.clone())
-            .collect::<Vec<_>>();
+            .map(|draft| {
+                if draft.name.trim().is_empty() {
+                    tr(locale, "未命名预设", "Untitled").into()
+                } else {
+                    draft.name.clone()
+                }
+            })
+            .collect();
         let active = view.selected;
-        let (name, enabled, uniform_level, system_theme, devices, device, level, online) =
+        let (name, enabled, uniform_level, system_theme, devices, device, level, online, overrides) =
             match active.and_then(|index| view.drafts.get(index)) {
                 Some(draft) => {
                     let devices = choices(&state.devices, draft);
@@ -762,6 +964,7 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
                         })
                         .unwrap_or_default();
                     let online = row.is_some_and(|(_, _, online)| *online);
+                    let overrides = overrides_summary(draft, &state.devices, locale);
                     (
                         draft.name.clone(),
                         draft.enabled,
@@ -771,6 +974,7 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
                         index,
                         level,
                         online,
+                        overrides,
                     )
                 }
                 None => (
@@ -782,11 +986,12 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
                     None,
                     String::new(),
                     false,
+                    String::new(),
                 ),
             };
         view.device = device.map(|index| devices[index].0.clone());
         (
-            labels,
+            titles,
             active,
             name,
             enabled,
@@ -796,30 +1001,28 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
             device,
             level,
             online,
+            overrides,
             view.loaded,
         )
     };
     let busy = state.pending.borrow().is_some();
-    let presets_combo = control(hwnd, PRESETS);
-    if selection_change.is_none() || !combo_matches(presets_combo, &labels) {
-        fill_combo(presets_combo, labels.into_iter(), active);
+    let list = control(hwnd, PRESETS);
+    if selection_change != Some(PRESETS) {
+        sync_listbox(list, titles.len(), active, &titles);
+    } else {
+        let _ = InvalidateRect(list, None, false);
     }
     if selection_change != Some(DISPLAYS) {
         fill_combo(
             control(hwnd, DISPLAYS),
-            devices.iter().map(|(_, name, _)| name.clone()),
+            devices.iter().map(|(_, label, _)| label.clone()),
             device,
         );
     }
     set_text(control(hwnd, NAME), &name);
     set_text(control(hwnd, UNIFORM_LEVEL), &uniform_level);
-    set_text(
-        control(hwnd, DEVICE_ID),
-        device
-            .map(|index| devices[index].0.as_str())
-            .unwrap_or_default(),
-    );
     set_text(control(hwnd, LEVEL), &level);
+    set_text(control(hwnd, LBL_OVERRIDES), &overrides_text);
     SendMessageW(
         control(hwnd, ENABLED),
         BM_SETCHECK,
@@ -844,15 +1047,16 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
             t("重新读取", "Reload")
         },
     );
+    let has_live_reading = state.devices.iter().any(|(_, _, pct)| pct.is_some());
     for (id, available) in [
-        (PRESETS, active.is_some()),
+        (PRESETS, loaded),
         (NEW, true),
         (NAME, active.is_some()),
         (ENABLED, active.is_some()),
         (SYSTEM_THEME, active.is_some()),
         (UNIFORM_LEVEL, active.is_some()),
+        (READ_CURRENT, active.is_some() && has_live_reading),
         (DISPLAYS, device.is_some()),
-        (DEVICE_ID, device.is_some()),
         (LEVEL, online),
         (REMOVE, active.is_some()),
         (IDOK.0, active.is_some()),
@@ -877,33 +1081,102 @@ unsafe fn capture(hwnd: HWND, state: &Editor) {
         state
             .devices
             .iter()
-            .find(|(online, _)| online.eq_ignore_ascii_case(&id))
-            .map(|(online, _)| online.clone())
+            .find(|(online, _, _)| online.eq_ignore_ascii_case(&id))
+            .map(|(online, _, _)| online.clone())
     });
     if let Some(index) = view.selected {
-        let draft = &mut view.drafts[index];
-        draft.name = name;
-        draft.enabled = enabled;
-        draft.uniform_level = uniform_level;
-        draft.system_theme = system_theme;
-        if let Some(id) = device {
-            let stale_keys: Vec<_> = draft
-                .levels
-                .keys()
-                .filter(|key| key.eq_ignore_ascii_case(&id) && *key != &id)
-                .cloned()
-                .collect();
-            for stale in stale_keys {
-                draft.levels.remove(&stale);
+        if let Some(draft) = view.drafts.get_mut(index) {
+            draft.name = name;
+            draft.enabled = enabled;
+            draft.uniform_level = uniform_level;
+            draft.system_theme = system_theme;
+            if let Some(id) = device {
+                let stale_keys: Vec<_> = draft
+                    .levels
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case(&id) && *key != &id)
+                    .cloned()
+                    .collect();
+                for stale in stale_keys {
+                    draft.levels.remove(&stale);
+                }
+                if level.trim().is_empty() {
+                    draft.levels.remove(&id);
+                } else {
+                    draft.levels.insert(id, level);
+                }
             }
-            draft.levels.insert(id, level);
         }
     }
 }
 
+unsafe fn sync_live_row(hwnd: HWND, state: &Editor) {
+    capture(hwnd, state);
+    let summary = {
+        let view = state.view.borrow();
+        view.selected
+            .and_then(|index| view.drafts.get(index))
+            .map(|draft| overrides_summary(draft, &state.devices, i18n::current()))
+            .unwrap_or_default()
+    };
+    set_text(control(hwnd, LBL_OVERRIDES), &summary);
+    let _ = InvalidateRect(control(hwnd, PRESETS), None, false);
+}
+
+unsafe fn read_current_brightness(hwnd: HWND, state: &Editor) {
+    capture(hwnd, state);
+    let mut applied = 0usize;
+    {
+        let mut view = state.view.borrow_mut();
+        let Some(index) = view.selected else {
+            return;
+        };
+        let Some(draft) = view.drafts.get_mut(index) else {
+            return;
+        };
+        for (id, _, pct) in &state.devices {
+            if let Some(percent) = pct {
+                let stale: Vec<_> = draft
+                    .levels
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case(id) && *key != id)
+                    .cloned()
+                    .collect();
+                for key in stale {
+                    draft.levels.remove(&key);
+                }
+                draft.levels.insert(id.clone(), percent.to_string());
+                applied += 1;
+            }
+        }
+    }
+    if applied == 0 {
+        status(
+            hwnd,
+            t(
+                "暂无已确认的当前亮度，请先刷新显示器亮度。",
+                "No confirmed brightness readings yet. Refresh displays first.",
+            ),
+        );
+        return;
+    }
+    render(hwnd, state, None);
+    let msg = match i18n::current() {
+        Locale::Zh => format!("已读取 {applied} 块屏幕的当前亮度，点击“保存”应用。"),
+        Locale::En => format!("Captured current brightness for {applied} display(s). Click Save."),
+    };
+    status(hwnd, &msg);
+}
+
 unsafe fn new_preset(hwnd: HWND, state: &Editor) {
     if !state.view.borrow().loaded {
-        start(hwnd, state, Edit::Load, preset::load, "正在读取亮度预设…");
+        start(
+            hwnd,
+            state,
+            Edit::Load,
+            preset::load,
+            t("正在读取亮度预设…", "Loading presets…"),
+        );
         return;
     }
     capture(hwnd, state);
@@ -911,7 +1184,13 @@ unsafe fn new_preset(hwnd: HWND, state: &Editor) {
     let index = view.drafts.len();
     if index >= 64 {
         drop(view);
-        status(hwnd, "亮度预设最多保存 64 个。");
+        status(
+            hwnd,
+            t(
+                "亮度预设最多保存 64 个。",
+                "At most 64 brightness presets can be saved.",
+            ),
+        );
         return;
     }
     let now = SystemTime::now()
@@ -923,9 +1202,13 @@ unsafe fn new_preset(hwnd: HWND, state: &Editor) {
         .map(|suffix| format!("{prefix}-{suffix}"))
         .find(|id| view.drafts.iter().all(|draft| draft.id != *id))
         .expect("at most 64 presets");
+    let default_name = match i18n::current() {
+        Locale::Zh => format!("新预设 {}", index + 1),
+        Locale::En => format!("Preset {}", index + 1),
+    };
     view.drafts.push(Draft {
         id,
-        name: format!("新预设 {}", index + 1),
+        name: default_name,
         enabled: true,
         uniform_level: String::new(),
         levels: BTreeMap::new(),
@@ -938,9 +1221,15 @@ unsafe fn new_preset(hwnd: HWND, state: &Editor) {
     status(
         hwnd,
         if state.devices.is_empty() {
-            "暂无可调光显示器，可仅设置 Windows 模式。"
+            t(
+                "暂无可调光显示器，可仅设置 Windows 外观。",
+                "No dimmable displays detected. You can still set Windows mode.",
+            )
         } else {
-            "可设置各屏亮度、Windows 模式，或同时设置两项。"
+            t(
+                "已新建预设草稿，请设置目标亮度或外观后点击“保存”。",
+                "Created preset draft. Set brightness or Windows mode, then click Save.",
+            )
         },
     );
     let _ = SetFocus(control(hwnd, NAME));
@@ -952,13 +1241,13 @@ unsafe fn save_or_delete(hwnd: HWND, state: &Editor, remove: bool) {
     let Some(index) = view.selected else {
         return;
     };
-    let draft = &view.drafts[index];
     let expected = view.saved.clone();
-    let mut records = expected.clone();
-    let original = records.iter().position(|record| record.id == draft.id);
-    if remove {
-        if let Some(original) = original {
+    let records = if remove {
+        let draft_id = view.drafts[index].id.clone();
+        let mut records = expected.clone();
+        if let Some(original) = records.iter().position(|record| record.id == draft_id) {
             records.remove(original);
+            records
         } else {
             view.drafts.remove(index);
             view.selected = index
@@ -967,52 +1256,70 @@ unsafe fn save_or_delete(hwnd: HWND, state: &Editor, remove: bool) {
             view.device = None;
             drop(view);
             render(hwnd, state, None);
-            status(hwnd, "已丢弃预设草稿。");
+            status(hwnd, t("已丢弃预设草稿。", "Discarded preset draft."));
             return;
         }
     } else {
-        let record = match draft.preset() {
-            Ok(record) => record,
-            Err(error) => {
+        match build_all_presets(&view.drafts) {
+            Ok(records) => records,
+            Err((bad_index, error)) => {
+                let failing_name = view.drafts[bad_index].name.trim().to_string();
+                view.selected = Some(bad_index);
+                view.device = None;
                 drop(view);
-                status(hwnd, &error);
+                render(hwnd, state, None);
+                let msg = if bad_index != index && !failing_name.is_empty() {
+                    format!("{failing_name}：{error}")
+                } else {
+                    error
+                };
+                status(hwnd, &msg);
                 return;
             }
-        };
-        if let Some(original) = original {
-            records[original] = record;
-        } else {
-            records.push(record);
         }
-    }
+    };
     drop(view);
-    if remove
-        && (MessageBoxW(
+    if remove {
+        let prompt = wide(t(
+            "删除所选预设？引用此预设的定时规则将无法应用它。",
+            "Delete the selected preset? Rules referencing it will no longer apply it.",
+        ));
+        let caption = wide(t("删除亮度预设", "Delete preset"));
+        if MessageBoxW(
             hwnd,
-            w!("删除所选预设？引用此预设的定时规则将无法应用它。"),
-            w!("删除亮度预设"),
+            PCWSTR(prompt.as_ptr()),
+            PCWSTR(caption.as_ptr()),
             MB_YESNO | MB_DEFBUTTON2,
         ) != IDYES
-            || state.closing.get())
-    {
-        return;
+            || state.closing.get()
+        {
+            return;
+        }
     }
     if let Err(error) = preset::validate_presets(&records) {
         status(hwnd, &error);
         return;
     }
     let (edit, message) = if remove {
-        (Edit::Delete(index), "正在删除亮度预设…")
+        (
+            Edit::Delete(index),
+            t("正在删除亮度预设…", "Deleting preset…"),
+        )
     } else {
-        (Edit::Save(index), "正在保存亮度预设…")
+        (Edit::Save(index), t("正在保存亮度预设…", "Saving presets…"))
     };
+    let conflict_msg = t(
+        "预设已被其他操作更新。请关闭并重新打开后再编辑。",
+        "Presets were modified externally. Reopen this dialog to edit.",
+    )
+    .to_string();
     start(
         hwnd,
         state,
         edit,
         move |dir| {
             if preset::load(dir)? != expected {
-                return Err("预设已被其他操作更新。请关闭并重新打开后再编辑。".into());
+                return Err(conflict_msg);
             }
             preset::save(dir, &records).map(|()| records)
         },
@@ -1029,7 +1336,13 @@ unsafe fn start(
 ) {
     if SetTimer(hwnd, TIMER_IO, 40, None) == 0 {
         render(hwnd, state, None);
-        status(hwnd, "无法等待预设操作，请重试。");
+        status(
+            hwnd,
+            t(
+                "无法等待预设操作，请重试。",
+                "Unable to schedule preset operation. Please retry.",
+            ),
+        );
         return;
     }
     let dir = state.dir.clone();
@@ -1042,7 +1355,11 @@ unsafe fn start(
     {
         let _ = KillTimer(hwnd, TIMER_IO);
         render(hwnd, state, None);
-        status(hwnd, &format!("无法启动预设操作：{error}"));
+        let msg = match i18n::current() {
+            Locale::Zh => format!("无法启动预设操作：{error}"),
+            Locale::En => format!("Failed to start preset task: {error}"),
+        };
+        status(hwnd, &msg);
         return;
     }
     state.pending.replace(Some(Pending { edit, result }));
@@ -1059,7 +1376,11 @@ unsafe fn complete(hwnd: HWND, state: &Editor) {
         match pending.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("预设操作线程已停止".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(t(
+                "预设操作线程已停止",
+                "Preset worker thread stopped unexpectedly.",
+            )
+            .into()),
         }
     };
     let Some(pending) = state.pending.take() else {
@@ -1077,30 +1398,40 @@ unsafe fn complete(hwnd: HWND, state: &Editor) {
                     view.selected = (!view.drafts.is_empty()).then_some(0);
                     view.loaded = true;
                     if view.drafts.is_empty() {
-                        "暂无亮度预设，可新建一项。"
+                        t(
+                            "暂无亮度预设，可点击“新建”创建。",
+                            "No presets yet. Click New to create one.",
+                        )
                     } else {
                         ""
                     }
                 }
                 Edit::Save(index) => {
-                    let id = &view.drafts[index].id;
-                    if let Some(record) = view.saved.iter().find(|record| &record.id == id) {
-                        view.drafts[index] = Draft::from(record);
-                    }
-                    "亮度预设已保存。"
+                    view.drafts = view.saved.iter().map(Draft::from).collect();
+                    view.selected = if view.drafts.is_empty() {
+                        None
+                    } else {
+                        Some(index.min(view.drafts.len() - 1))
+                    };
+                    t("亮度预设已保存。", "Brightness presets saved.")
                 }
                 Edit::Delete(index) => {
-                    view.drafts.remove(index);
+                    if index < view.drafts.len() {
+                        view.drafts.remove(index);
+                    }
                     view.selected = index
                         .checked_sub(1)
                         .or_else(|| (!view.drafts.is_empty()).then_some(0));
                     view.device = None;
-                    "亮度预设已删除。"
+                    t("亮度预设已删除。", "Brightness preset deleted.")
                 }
             }
             .to_owned()
         }
-        Err(error) => format!("预设操作失败：{error}"),
+        Err(error) => match i18n::current() {
+            Locale::Zh => format!("预设操作失败：{error}"),
+            Locale::En => format!("Preset operation failed: {error}"),
+        },
     };
     if saved_change {
         let saved = state.view.borrow().saved.clone();
@@ -1152,6 +1483,77 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = state.dpi.get();
+                let (min_w, min_h) = window_outer_size(
+                    scale_px(600, dpi),
+                    scale_px(460, dpi),
+                    WINDOW_STYLE_FLAGS,
+                    WINDOW_EX_FLAGS,
+                    dpi,
+                );
+                info.ptMinTrackSize = POINT { x: min_w, y: min_h };
+            }
+            return LRESULT(0);
+        }
+        WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
+            layout(hwnd, &state);
+            return LRESULT(0);
+        }
+        WM_MEASUREITEM => {
+            if let Some(mi) = (lparam.0 as *mut MEASUREITEMSTRUCT).as_mut() {
+                if mi.CtlID == PRESETS as u32 {
+                    mi.itemHeight = scale_px(46, state.dpi.get()).max(34) as u32;
+                    return LRESULT(1);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_DRAWITEM => {
+            if let Some(draw) = (lparam.0 as *const DRAWITEMSTRUCT).as_ref() {
+                if draw.CtlID == PRESETS as u32 && draw.itemID != u32::MAX {
+                    let index = draw.itemID as usize;
+                    let locale = i18n::current();
+                    let row_data = {
+                        let view = state.view.borrow();
+                        view.drafts.get(index).map(|draft| {
+                            let title = if draft.name.trim().is_empty() {
+                                tr(locale, "未命名预设", "Untitled").to_string()
+                            } else {
+                                draft.name.clone()
+                            };
+                            let subtitle = preset_row_summary(draft, locale);
+                            let badge = if draft.enabled {
+                                (tr(locale, "启用", "On"), true)
+                            } else {
+                                (tr(locale, "停用", "Off"), false)
+                            };
+                            (title, subtitle, badge)
+                        })
+                    };
+                    if let Some((title, subtitle, badge)) = row_data {
+                        let row = ListRow {
+                            title: &title,
+                            subtitle: &subtitle,
+                            badge: Some(badge),
+                        };
+                        editor_ui::draw_list_item(
+                            draw,
+                            &row,
+                            state.palette,
+                            state.dpi.get(),
+                            state.font.get(),
+                            state.hint_font.get(),
+                        );
+                        return LRESULT(1);
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        DM_GETDEFID => return LRESULT(((DC_HASDEFID << 16) | IDOK.0 as usize) as isize),
         WM_COMMAND
             if !state.closing.get()
                 && !state.rendering.get()
@@ -1160,9 +1562,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let id = (wparam.0 & 0xffff) as i32;
             let notification = (wparam.0 >> 16) as u32;
             match (id, notification) {
-                (PRESETS, CBN_SELCHANGE) => {
+                (PRESETS, LBN_SELCHANGE) => {
                     capture(hwnd, &state);
-                    let selected = combo_selection(hwnd, PRESETS);
+                    let sel =
+                        SendMessageW(control(hwnd, PRESETS), LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let selected = usize::try_from(sel).ok();
                     let mut view = state.view.borrow_mut();
                     view.selected = selected.filter(|index| *index < view.drafts.len());
                     view.device = None;
@@ -1187,9 +1591,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     drop(view);
                     render(hwnd, &state, Some(DISPLAYS));
                 }
+                (NAME | UNIFORM_LEVEL | LEVEL, EN_CHANGE)
+                | (ENABLED, BN_CLICKED)
+                | (SYSTEM_THEME, CBN_SELCHANGE) => {
+                    sync_live_row(hwnd, &state);
+                }
+                (READ_CURRENT, BN_CLICKED) => read_current_brightness(hwnd, &state),
                 (NEW, BN_CLICKED) => new_preset(hwnd, &state),
                 (REMOVE, BN_CLICKED) => save_or_delete(hwnd, &state, true),
-                (id, BN_CLICKED) if id == IDOK.0 => save_or_delete(hwnd, &state, false),
+                (id, notification)
+                    if id == IDOK.0 && (notification == 0 || notification == BN_CLICKED) =>
+                {
+                    save_or_delete(hwnd, &state, false)
+                }
                 (id, notification)
                     if id == IDCANCEL.0 && (notification == 0 || notification == BN_CLICKED) =>
                 {
@@ -1206,10 +1620,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let old_title = state.title_font.replace(font(scale_px(20, dpi), 600));
             let old_sec = state.section_font.replace(font(scale_px(14, dpi), 600));
             let old_hint = state.hint_font.replace(font(scale_px(13, dpi), 400));
-            for id in ALL_CONTROLS {
+            for id in ALL_CONTROLS.into_iter().chain([IDOK.0, IDCANCEL.0]) {
                 let handle = match id {
                     LBL_TITLE => state.title_font.get(),
-                    LBL_SUBTITLE | DEVICE_ID | LBL_UNIFORM_HINT | LBL_LEVEL_HINT | STATUS => {
+                    LBL_SUBTITLE | LBL_UNIFORM_PCT | LBL_LEVEL_HINT | LBL_OVERRIDES | STATUS => {
                         state.hint_font.get()
                     }
                     _ => state.font.get(),
@@ -1258,22 +1672,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             {
                 let draw = &*(lparam.0 as *const NMCUSTOMDRAW);
                 let id = GetDlgCtrlID(header.hwndFrom);
+                let footer_backdrop = editor_ui::footer_bg(state.palette);
                 let style = match id {
-                    x if x == IDOK.0 => Some((ButtonKind::Primary, false)),
-                    x if x == IDCANCEL.0 => Some((ButtonKind::Secondary, false)),
-                    REMOVE => Some((ButtonKind::Danger, false)),
-                    NEW => Some((ButtonKind::Secondary, true)),
-                    ENABLED => Some((ButtonKind::Checkbox, true)),
+                    x if x == IDOK.0 => Some((ButtonKind::Primary, false, footer_backdrop)),
+                    x if x == IDCANCEL.0 => Some((ButtonKind::Secondary, false, footer_backdrop)),
+                    REMOVE => Some((ButtonKind::Danger, true, state.palette.surface)),
+                    NEW | READ_CURRENT => {
+                        Some((ButtonKind::Secondary, true, state.palette.surface))
+                    }
+                    ENABLED => Some((ButtonKind::Checkbox, true, state.palette.surface)),
                     _ => None,
                 };
-                if let Some((kind, on_card)) = style {
-                    return editor_ui::custom_draw_button(
+                if let Some((kind, on_card, backdrop)) = style {
+                    return editor_ui::custom_draw_button_with_backdrop(
                         draw,
                         state.palette,
                         state.dpi.get(),
                         state.font.get(),
                         kind,
                         on_card,
+                        backdrop,
                     );
                 }
             }
@@ -1282,35 +1700,52 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_PAINT => {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
-            let (cards, headers, divider_y) = card_geometry(client, state.dpi.get());
-            editor_ui::paint_surface(
+            let (cards, headers, footer_y) = card_geometry(client, state.dpi.get());
+            editor_ui::paint_surface_ex(
                 hwnd,
                 state.palette,
                 state.dpi.get(),
                 &cards,
                 &headers,
                 state.section_font.get(),
-                Some(divider_y),
+                Some(footer_y),
             );
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(wparam.0 as *mut _);
+            SetTextColor(dc, state.palette.ink);
+            SetBkColor(dc, editor_ui::edit_bg(state.palette));
+            return LRESULT(state.control_brush.0 as isize);
+        }
+        WM_CTLCOLORLISTBOX => {
+            let dc = HDC(wparam.0 as *mut _);
+            SetTextColor(dc, state.palette.ink);
+            SetBkColor(dc, state.palette.surface);
+            return LRESULT(state.surface.0 as isize);
+        }
+        WM_CTLCOLORSTATIC => {
             let dc = HDC(wparam.0 as *mut _);
             let child = HWND(lparam.0 as *mut _);
             let id = GetDlgCtrlID(child);
+            let is_disabled_edit =
+                matches!(id, NAME | UNIFORM_LEVEL | LEVEL) && !IsWindowEnabled(child).as_bool();
             let muted = matches!(
                 id,
-                LBL_SUBTITLE | DEVICE_ID | LBL_UNIFORM_HINT | LBL_LEVEL_HINT | STATUS
+                LBL_SUBTITLE | LBL_UNIFORM_PCT | LBL_LEVEL_HINT | LBL_OVERRIDES | STATUS
             );
             SetTextColor(
                 dc,
-                if muted {
+                if is_disabled_edit {
+                    state.palette.disabled
+                } else if muted {
                     state.palette.secondary
                 } else {
                     state.palette.ink
                 },
             );
-            let on_bg = msg == WM_CTLCOLORSTATIC && matches!(id, LBL_TITLE | LBL_SUBTITLE | STATUS);
-            let (color, brush) = if on_bg {
+            let (color, brush) = if id == STATUS {
+                (editor_ui::footer_bg(state.palette), state.footer_brush)
+            } else if matches!(id, LBL_TITLE | LBL_SUBTITLE) {
                 (state.palette.bg, state.background)
             } else {
                 (state.palette.surface, state.surface)
@@ -1339,7 +1774,7 @@ mod tests {
             system_theme: Some(SystemTheme::Light),
         };
         let mut draft = Draft::from(&saved);
-        let devices = vec![("ddc:full-id-1".into(), "屏幕 1 · 同型号".into())];
+        let devices = vec![("ddc:full-id-1".into(), "屏幕 1 · 同型号".into(), Some(60))];
         let rows = choices(&devices, &draft);
         assert_eq!((rows[0].0.as_str(), rows[0].2), ("ddc:full-id-1", true));
         assert_eq!((rows[1].0.as_str(), rows[1].2), ("ddc:full-id-2", false));
@@ -1374,5 +1809,43 @@ mod tests {
         assert!(preset.is_available());
         assert!(preset.command().is_none());
         assert_eq!(preset.system_theme, Some(SystemTheme::Dark));
+    }
+
+    #[test]
+    fn preset_row_summary_and_save_all_drafts_preserve_multiple_edits() {
+        let d1 = Draft {
+            id: "night".into(),
+            name: "夜间".into(),
+            enabled: true,
+            uniform_level: "20".into(),
+            levels: BTreeMap::new(),
+            system_theme: Some(SystemTheme::Dark),
+        };
+        let d2 = Draft {
+            id: "work".into(),
+            name: "工作".into(),
+            enabled: true,
+            uniform_level: String::new(),
+            levels: BTreeMap::from([("wmi:1".into(), "45".into()), ("ddc:2".into(), "70".into())]),
+            system_theme: None,
+        };
+        let d3 = Draft {
+            id: "light".into(),
+            name: "浅色".into(),
+            enabled: true,
+            uniform_level: String::new(),
+            levels: BTreeMap::new(),
+            system_theme: Some(SystemTheme::Light),
+        };
+        assert_eq!(preset_row_summary(&d1, Locale::Zh), "全部 20% · 深色模式");
+        assert_eq!(preset_row_summary(&d2, Locale::Zh), "2 屏独立");
+        assert_eq!(preset_row_summary(&d3, Locale::Zh), "仅 Windows 浅色");
+        assert_eq!(preset_row_summary(&d3, Locale::En), "Windows Light only");
+
+        let built = build_all_presets(&[d1, d2, d3]).unwrap();
+        assert_eq!(built.len(), 3);
+        assert_eq!(built[0].uniform_level, Some(20));
+        assert_eq!(built[1].values["wmi:1"], 45);
+        assert_eq!(built[2].system_theme, Some(SystemTheme::Light));
     }
 }
