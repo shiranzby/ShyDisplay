@@ -881,8 +881,8 @@ impl Panel {
             Row {
                 title: l("托盘图标", "Tray icon"),
                 desc: l(
-                    "选择任务栏通知区域显示的图标",
-                    "Choose the icon shown in the notification area",
+                    "选择通知区域图标，自动适配浅深色任务栏",
+                    "Auto-adapts icon color to light/dark taskbars",
                 ),
                 group: 2,
                 kind: RowKind::Choice(vec![

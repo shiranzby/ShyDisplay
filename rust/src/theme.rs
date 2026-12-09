@@ -430,6 +430,19 @@ pub fn system_dark(test_directory: Option<&Path>) -> bool {
     theme_preference(APPS_THEME) == Some(0)
 }
 
+pub fn shell_dark(test_directory: Option<&Path>) -> bool {
+    if let Some(dir) = test_directory {
+        match std::fs::read_to_string(dir.join("shell-theme")) {
+            Ok(value) => return value.trim() == "dark",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return system_dark(Some(dir));
+            }
+            Err(_) => return false,
+        }
+    }
+    theme_preference(SHELL_THEME) == Some(0)
+}
+
 fn write_preference(key: HKEY, name: PCWSTR, value: Option<u32>) -> Result<(), String> {
     let result = unsafe {
         match value {
@@ -653,6 +666,27 @@ mod tests {
         set_system_dark(false, fixture).unwrap();
         assert!(!system_dark(fixture));
         assert_eq!(fs::read(&path).unwrap(), b"light");
+    }
+
+    #[test]
+    fn shell_dark_prefers_shell_theme_fixture_and_falls_back_to_system_theme() {
+        let dir = TemporaryDirectory::new();
+        let fixture = Some(dir.0.as_path());
+        let shell_path = dir.0.join("shell-theme");
+
+        assert!(!shell_dark(fixture));
+        set_system_dark(true, fixture).unwrap();
+        assert!(shell_dark(fixture));
+
+        fs::write(&shell_path, "light\n").unwrap();
+        assert!(!shell_dark(fixture));
+
+        set_system_dark(false, fixture).unwrap();
+        fs::write(&shell_path, " dark ").unwrap();
+        assert!(shell_dark(fixture));
+
+        fs::remove_file(&shell_path).unwrap();
+        assert!(!shell_dark(fixture));
     }
 
     fn contrast(a: COLORREF, b: COLORREF) -> f64 {

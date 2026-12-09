@@ -985,6 +985,8 @@ struct App {
     brightness_reapply: Option<BrightnessReapply>,
     message: String,
     taskbar: u32,
+    tray_registered: bool,
+    last_shell_dark: Option<bool>,
     tray_v4: bool,
     tray_click: TrayClick,
     tray_wheel: Option<tray_wheel::Listener>,
@@ -7322,19 +7324,37 @@ unsafe fn show_tray_presets(owner: HWND) {
 }
 
 unsafe fn refresh_system_theme() {
-    let Some((panel, popup, preference, test_dir)) = state(|s| {
+    let Some((
+        owner,
+        panel,
+        popup,
+        preference,
+        desired,
+        tray_registered,
+        last_shell_dark,
+        test_dir,
+    )) = state(|s| {
         (
+            s.owner,
             s.settings,
             s.tray_popup,
             s.draft.theme,
+            s.desired,
+            s.tray_registered,
+            s.last_shell_dark,
             s.opts.test.then(|| s.opts.dir.clone()),
         )
-    }) else {
+    })
+    else {
         return;
     };
     let dark = theme::system_dark(test_dir.as_deref());
     p::system_theme_changed(panel, dark);
     tray_popup::set_theme(popup, preference, Some(dark));
+    let shell_dark = theme::shell_dark(test_dir.as_deref());
+    if tray_registered && !owner.0.is_null() && last_shell_dark != Some(shell_dark) {
+        tray(NIM_MODIFY, owner, desired);
+    }
 }
 
 unsafe fn toggle_system_theme() {
@@ -10007,10 +10027,22 @@ unsafe fn tray(operation: NOTIFY_ICON_MESSAGE, owner: HWND, dark: bool) -> bool 
     if state(|s| s.opts.simulate_cli_server).unwrap_or(false) {
         return true;
     }
+    let test_dir = state(|s| s.opts.test.then(|| s.opts.dir.clone())).flatten();
+    let taskbar_dark = theme::shell_dark(test_dir.as_deref());
     let skip_shell_registration =
         state(|s| s.opts.test && std::env::var_os(TEST_NO_SHELL_TRAY).is_some()).unwrap_or(false);
     if skip_shell_registration {
-        if let Some(dir) = state(|s| s.opts.test.then(|| s.opts.dir.clone())).flatten() {
+        state(|s| match operation {
+            NIM_ADD | NIM_MODIFY => {
+                s.tray_registered = true;
+                s.last_shell_dark = Some(taskbar_dark);
+            }
+            NIM_DELETE => {
+                s.tray_registered = false;
+            }
+            _ => {}
+        });
+        if let Some(dir) = test_dir {
             let _ = storage::atomic_json(
                 &dir.join("tray.json"),
                 &serde_json::json!({
@@ -10025,6 +10057,12 @@ unsafe fn tray(operation: NOTIFY_ICON_MESSAGE, owner: HWND, dark: bool) -> bool 
         return true;
     }
     let guid = tray_guid();
+    let style = state(|s| s.saved.tray_icon).unwrap_or_default();
+    let dpi = if owner.0.is_null() {
+        96
+    } else {
+        GetDpiForWindow(owner).max(96)
+    };
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: owner,
@@ -10032,7 +10070,7 @@ unsafe fn tray(operation: NOTIFY_ICON_MESSAGE, owner: HWND, dark: bool) -> bool 
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_GUID,
         guidItem: guid,
         uCallbackMessage: WM_TRAY,
-        hIcon: tray_popup::notification_icon(state(|s| s.saved.tray_icon).unwrap_or_default()),
+        hIcon: tray_popup::notification_icon(style, taskbar_dark, dpi),
         ..Default::default()
     };
     let status = if dark { "模拟熄屏中" } else { "就绪" };
@@ -10058,19 +10096,19 @@ unsafe fn tray(operation: NOTIFY_ICON_MESSAGE, owner: HWND, dark: bool) -> bool 
             false
         };
         state(|s| {
+            s.tray_registered = success;
+            if success {
+                s.last_shell_dark = Some(taskbar_dark);
+            }
             s.tray_v4 = version4;
             s.tray_click = TrayClick::default();
         });
+    } else if operation == NIM_MODIFY && success {
+        state(|s| s.last_shell_dark = Some(taskbar_dark));
+    } else if operation == NIM_DELETE {
+        state(|s| s.tray_registered = false);
     }
-    if let Some(dir) = state(|s| {
-        if s.opts.test {
-            Some(s.opts.dir.clone())
-        } else {
-            None
-        }
-    })
-    .flatten()
-    {
+    if let Some(dir) = test_dir {
         let _ = storage::atomic_json(
             &dir.join("tray.json"),
             &serde_json::json!({"success":success,"operation":operation.0,"guid":format!("{guid:?}"),"owner":owner.0 as usize,"id":1}),
@@ -10378,6 +10416,17 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
             refresh_system_theme();
             publish();
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if let Some((owner, desired)) = state(|s| {
+                (s.tray_registered && !s.exiting && !s.owner.0.is_null())
+                    .then_some((s.owner, s.desired))
+            })
+            .flatten()
+            {
+                tray(NIM_MODIFY, owner, desired);
+            }
             LRESULT(0)
         }
         WM_SHOW => {
@@ -11450,6 +11499,8 @@ pub fn run() -> Result<(), String> {
                 brightness_reapply: None,
                 message,
                 taskbar,
+                tray_registered: false,
+                last_shell_dark: None,
                 tray_v4: false,
                 tray_click: TrayClick::default(),
                 tray_wheel: None,

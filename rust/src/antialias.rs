@@ -868,40 +868,48 @@ pub unsafe fn fluent_icon(
                 checked(gp::GdipDrawLine(g, pen.ptr, cx, cy, px(11.0), py(9.6)))?;
             }
             FluentIcon::Settings => {
-                // Smooth 8-tooth Fluent gear: outer ring + 8 rounded radial spokes + inner hub.
-                let ring_r = 4.6 * unit;
-                checked(gp::GdipDrawEllipse(
-                    g,
-                    pen.ptr,
-                    cx - ring_r,
-                    cy - ring_r,
-                    ring_r * 2.0,
-                    ring_r * 2.0,
-                ))?;
-                let hub_r = 2.0 * unit;
-                checked(gp::GdipDrawEllipse(
-                    g,
-                    pen.ptr,
-                    cx - hub_r,
-                    cy - hub_r,
-                    hub_r * 2.0,
-                    hub_r * 2.0,
-                ))?;
-                let tooth_pen = make_pen(color, (stroke * 1.25).clamp(1.6, 3.2), true, cf)?;
-                let r_in = 4.8 * unit;
-                let r_out = 6.4 * unit;
-                for i in 0..8 {
-                    let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                    let (s, c) = a.sin_cos();
-                    checked(gp::GdipDrawLine(
-                        g,
-                        tooth_pen.ptr,
-                        cx + c * r_in,
-                        cy + s * r_in,
-                        cx + c * r_out,
-                        cy + s * r_out,
-                    ))?;
+                // Continuous 6-tooth Windows 11 Segoe Fluent gear contour + concentric hub.
+                let r_root = 5.05 * unit;
+                let r_tip = 7.00 * unit;
+                let r_hub = 2.25 * unit;
+                let gear_pen = make_pen(color, (size * 0.076).clamp(1.15, 2.4), true, cf)?;
+                let mut gear = Resource::new(gp::GdipDeletePath, cf);
+                checked(gp::GdipCreatePath(gp::FillModeWinding, &mut gear.ptr))?;
+                let steps = 120usize;
+                let mut prev: Option<(f32, f32)> = None;
+                for i in 0..steps {
+                    let ang = (std::f32::consts::TAU * i as f32 / steps as f32)
+                        - std::f32::consts::FRAC_PI_2;
+                    let sector =
+                        ((ang + std::f32::consts::FRAC_PI_2) / std::f32::consts::FRAC_PI_3 + 0.5)
+                            .rem_euclid(1.0)
+                            - 0.5;
+                    let a = sector.abs();
+                    let t = if a <= 0.13 {
+                        1.0
+                    } else if a >= 0.30 {
+                        0.0
+                    } else {
+                        let u = (a - 0.13) / (0.30 - 0.13);
+                        1.0 - u * u * (3.0 - 2.0 * u)
+                    };
+                    let r = r_root + (r_tip - r_root) * t;
+                    let pt = (cx + ang.cos() * r, cy + ang.sin() * r);
+                    if let Some((x0, y0)) = prev {
+                        checked(gp::GdipAddPathLine(gear.ptr, x0, y0, pt.0, pt.1))?;
+                    }
+                    prev = Some(pt);
                 }
+                checked(gp::GdipClosePathFigure(gear.ptr))?;
+                checked(gp::GdipDrawPath(g, gear_pen.ptr, gear.ptr))?;
+                checked(gp::GdipDrawEllipse(
+                    g,
+                    gear_pen.ptr,
+                    cx - r_hub,
+                    cy - r_hub,
+                    r_hub * 2.0,
+                    r_hub * 2.0,
+                ))?;
             }
             FluentIcon::PictureSliders => {
                 for (row_y, knob_x) in [(4.0, 5.5), (8.0, 10.8), (12.0, 6.8)] {
@@ -1477,6 +1485,66 @@ mod tests {
                 COLORREF(0x00E5_E5E5),
             ));
             assert!(checkmark(dc, box_rect, COLORREF(0x00FF_FFFF), 144));
+
+            SelectObject(dc, prev);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn settings_gear_renders_open_hub_across_sizes() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.0.is_null());
+            let canvas = 48_i32;
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: canvas,
+                    biHeight: -canvas,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("dib");
+            let prev = SelectObject(dc, bmp);
+            let buf =
+                std::slice::from_raw_parts_mut(bits.cast::<u32>(), (canvas * canvas) as usize);
+            let center = canvas / 2;
+
+            for icon_size in [14.0_f32, 16.0, 20.0, 24.0, 32.0] {
+                buf.fill(0x00FF_FFFF);
+                assert!(
+                    fluent_icon(
+                        dc,
+                        FluentIcon::Settings,
+                        center as f32,
+                        center as f32,
+                        icon_size,
+                        COLORREF(0x001B_1B1B),
+                        None,
+                    ),
+                    "settings gear failed at size {icon_size}"
+                );
+                let ink_pixels = buf
+                    .iter()
+                    .filter(|&&px| (px & 0x00FF_FFFF) != 0x00FF_FFFF)
+                    .count();
+                assert!(
+                    ink_pixels >= 24,
+                    "settings gear drew too few pixels at size {icon_size}: {ink_pixels}"
+                );
+                let center_px = buf[(center * canvas + center) as usize] & 0x00FF_FFFF;
+                assert_eq!(
+                    center_px, 0x00FF_FFFF,
+                    "settings gear center pixel at size {icon_size} should remain unfilled, got 0x{center_px:06X}"
+                );
+            }
 
             SelectObject(dc, prev);
             let _ = DeleteObject(bmp);
