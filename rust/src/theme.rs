@@ -222,156 +222,90 @@ pub fn palette(dark: bool, style: InterfaceStyle) -> Palette {
     palette_with_accent(dark, style, None)
 }
 
-pub fn palette_for(dark: bool, style: InterfaceStyle, test_mode: bool) -> Palette {
-    let accent = (!test_mode && style == InterfaceStyle::Fluent)
-        .then(system_accent_rgb)
-        .flatten();
-    palette_with_accent(dark, style, accent)
+pub fn palette_for(dark: bool, _style: InterfaceStyle, test_mode: bool) -> Palette {
+    let accent = (!test_mode).then(system_accent_rgb).flatten();
+    palette_with_accent(dark, InterfaceStyle::Fluent, accent)
 }
 
 pub fn palette_with_accent(
     dark: bool,
-    style: InterfaceStyle,
+    _style: InterfaceStyle,
     custom_accent: Option<(u8, u8, u8)>,
 ) -> Palette {
-    if style == InterfaceStyle::Fluent {
-        let mut colors = if dark {
-            Palette {
-                dark: true,
-                style,
-                bg: rgb(0x20, 0x20, 0x20),
-                layer: rgb(0x27, 0x27, 0x27),
-                layer_border: rgb(0x1D, 0x1D, 0x1D),
-                surface: rgb(0x2D, 0x2D, 0x2D),
-                control: rgb(0x36, 0x36, 0x36),
-                ink: rgb(0xFF, 0xFF, 0xFF),
-                secondary: rgb(0xC5, 0xC5, 0xC5),
-                line: rgb(0x38, 0x38, 0x38),
-                border: rgb(0x42, 0x42, 0x42),
-                border_elevation: rgb(0x52, 0x52, 0x52),
-                input_bottom: rgb(0x9A, 0x9A, 0x9A),
-                hover: rgb(0x3F, 0x3F, 0x3F),
-                pressed: rgb(0x2B, 0x2B, 0x2B),
-                subtle_hover: rgb(0x2D, 0x2D, 0x2D),
-                subtle_pressed: rgb(0x29, 0x29, 0x29),
-                subtle_selected: rgb(0x2E, 0x2E, 0x2E),
-                footer_bg: rgb(0x1C, 0x1C, 0x1C),
-                caption_hover: rgb(0x33, 0x33, 0x33),
-                disabled: rgb(0x78, 0x78, 0x78),
-                accent: rgb(0x4C, 0xC2, 0xFF),
-                primary: rgb(0x4C, 0xC2, 0xFF),
-                primary_hover: rgb(0x47, 0xB1, 0xE8),
-                primary_pressed: rgb(0x42, 0xA1, 0xD2),
-                primary_ink: rgb(0x00, 0x00, 0x00),
-                track: rgb(0x63, 0x63, 0x63),
-                off: rgb(0x9B, 0x9B, 0x9B),
-            }
-        } else {
-            Palette {
-                dark: false,
-                style,
-                bg: rgb(0xF3, 0xF3, 0xF3),
-                layer: rgb(0xF9, 0xF9, 0xF9),
-                layer_border: rgb(0xE5, 0xE5, 0xE5),
-                surface: rgb(0xFF, 0xFF, 0xFF),
-                control: rgb(0xFC, 0xFC, 0xFC),
-                ink: rgb(0x1B, 0x1B, 0x1B),
-                secondary: rgb(0x5C, 0x5C, 0x5C),
-                line: rgb(0xE5, 0xE5, 0xE5),
-                border: rgb(0xDF, 0xDF, 0xDF),
-                border_elevation: rgb(0xC6, 0xC6, 0xC6),
-                input_bottom: rgb(0x86, 0x86, 0x86),
-                hover: rgb(0xF6, 0xF6, 0xF6),
-                pressed: rgb(0xEE, 0xEE, 0xEE),
-                subtle_hover: rgb(0xE9, 0xE9, 0xE9),
-                subtle_pressed: rgb(0xE2, 0xE2, 0xE2),
-                subtle_selected: rgb(0xEA, 0xEA, 0xEA),
-                footer_bg: rgb(0xEA, 0xEA, 0xEA),
-                caption_hover: rgb(0xE5, 0xE5, 0xE5),
-                disabled: rgb(0x9E, 0x9E, 0x9E),
-                accent: rgb(0x00, 0x67, 0xC0),
-                primary: rgb(0x00, 0x67, 0xC0),
-                primary_hover: rgb(0x16, 0x72, 0xC4),
-                primary_pressed: rgb(0x00, 0x54, 0x9E),
-                primary_ink: rgb(0xFF, 0xFF, 0xFF),
-                track: rgb(0xBF, 0xBF, 0xBF),
-                off: rgb(0x75, 0x75, 0x75),
-            }
-        };
-        if let Some((primary, hover, pressed, ink)) =
-            custom_accent.and_then(|rgb_val| derive_fluent_accent(rgb_val, dark, colors.surface))
-        {
-            colors.accent = primary;
-            colors.primary = primary;
-            colors.primary_hover = hover;
-            colors.primary_pressed = pressed;
-            colors.primary_ink = ink;
-        }
-        return colors;
-    }
-    if dark {
+    let style = InterfaceStyle::Fluent;
+    let mut colors = if dark {
         Palette {
             dark: true,
             style,
             bg: rgb(0x20, 0x20, 0x20),
-            layer: rgb(0x20, 0x20, 0x20),
-            layer_border: rgb(0x38, 0x38, 0x38),
-            surface: rgb(0x2B, 0x2B, 0x2B),
-            control: rgb(0x2B, 0x2B, 0x2B),
-            ink: rgb(0xF1, 0xF1, 0xF1),
-            secondary: rgb(0xB8, 0xB8, 0xB8),
-            line: rgb(0x44, 0x44, 0x44),
-            border: rgb(0x66, 0x66, 0x66),
-            border_elevation: rgb(0x66, 0x66, 0x66),
-            input_bottom: rgb(0x88, 0x88, 0x88),
-            hover: rgb(0x36, 0x36, 0x36),
-            pressed: rgb(0x40, 0x40, 0x40),
-            subtle_hover: rgb(0x32, 0x32, 0x32),
-            subtle_pressed: rgb(0x3A, 0x3A, 0x3A),
-            subtle_selected: rgb(0x38, 0x38, 0x38),
-            footer_bg: rgb(0x20, 0x20, 0x20),
-            caption_hover: rgb(0x38, 0x38, 0x38),
-            disabled: rgb(0x92, 0x92, 0x92),
-            accent: rgb(0xFF, 0x73, 0x73),
-            primary: rgb(0xC5, 0x35, 0x35),
-            primary_hover: rgb(0xB4, 0x2F, 0x2F),
-            primary_pressed: rgb(0xA8, 0x2B, 0x2B),
-            primary_ink: rgb(0xFF, 0xFF, 0xFF),
-            track: rgb(0x69, 0x69, 0x69),
-            off: rgb(0xB8, 0xB8, 0xB8),
+            layer: rgb(0x27, 0x27, 0x27),
+            layer_border: rgb(0x1D, 0x1D, 0x1D),
+            surface: rgb(0x2D, 0x2D, 0x2D),
+            control: rgb(0x36, 0x36, 0x36),
+            ink: rgb(0xFF, 0xFF, 0xFF),
+            secondary: rgb(0xC5, 0xC5, 0xC5),
+            line: rgb(0x38, 0x38, 0x38),
+            border: rgb(0x42, 0x42, 0x42),
+            border_elevation: rgb(0x52, 0x52, 0x52),
+            input_bottom: rgb(0x9A, 0x9A, 0x9A),
+            hover: rgb(0x3F, 0x3F, 0x3F),
+            pressed: rgb(0x2B, 0x2B, 0x2B),
+            subtle_hover: rgb(0x2D, 0x2D, 0x2D),
+            subtle_pressed: rgb(0x29, 0x29, 0x29),
+            subtle_selected: rgb(0x2E, 0x2E, 0x2E),
+            footer_bg: rgb(0x1C, 0x1C, 0x1C),
+            caption_hover: rgb(0x33, 0x33, 0x33),
+            disabled: rgb(0x78, 0x78, 0x78),
+            accent: rgb(0x4C, 0xC2, 0xFF),
+            primary: rgb(0x4C, 0xC2, 0xFF),
+            primary_hover: rgb(0x47, 0xB1, 0xE8),
+            primary_pressed: rgb(0x42, 0xA1, 0xD2),
+            primary_ink: rgb(0x00, 0x00, 0x00),
+            track: rgb(0x63, 0x63, 0x63),
+            off: rgb(0x9B, 0x9B, 0x9B),
         }
     } else {
         Palette {
             dark: false,
             style,
             bg: rgb(0xF3, 0xF3, 0xF3),
-            layer: rgb(0xF3, 0xF3, 0xF3),
+            layer: rgb(0xF9, 0xF9, 0xF9),
             layer_border: rgb(0xE5, 0xE5, 0xE5),
             surface: rgb(0xFF, 0xFF, 0xFF),
-            control: rgb(0xFF, 0xFF, 0xFF),
-            ink: rgb(0x20, 0x20, 0x20),
-            secondary: rgb(0x66, 0x66, 0x66),
+            control: rgb(0xFC, 0xFC, 0xFC),
+            ink: rgb(0x1B, 0x1B, 0x1B),
+            secondary: rgb(0x5C, 0x5C, 0x5C),
             line: rgb(0xE5, 0xE5, 0xE5),
-            border: rgb(0xD3, 0xD3, 0xD3),
-            border_elevation: rgb(0xD3, 0xD3, 0xD3),
-            input_bottom: rgb(0xA8, 0xA8, 0xA8),
-            hover: rgb(0xF7, 0xF7, 0xF7),
-            pressed: rgb(0xF0, 0xF0, 0xF0),
-            subtle_hover: rgb(0xEB, 0xEB, 0xEB),
-            subtle_pressed: rgb(0xE3, 0xE3, 0xE3),
+            border: rgb(0xDF, 0xDF, 0xDF),
+            border_elevation: rgb(0xC6, 0xC6, 0xC6),
+            input_bottom: rgb(0x86, 0x86, 0x86),
+            hover: rgb(0xF6, 0xF6, 0xF6),
+            pressed: rgb(0xEE, 0xEE, 0xEE),
+            subtle_hover: rgb(0xE9, 0xE9, 0xE9),
+            subtle_pressed: rgb(0xE2, 0xE2, 0xE2),
             subtle_selected: rgb(0xEA, 0xEA, 0xEA),
-            footer_bg: rgb(0xF3, 0xF3, 0xF3),
-            caption_hover: rgb(0xE8, 0xE8, 0xE8),
-            disabled: rgb(0x77, 0x77, 0x77),
-            accent: rgb(0xEB, 0x4B, 0x4B),
-            primary: rgb(0xCB, 0x35, 0x35),
-            primary_hover: rgb(0xB8, 0x2E, 0x2E),
-            primary_pressed: rgb(0xA8, 0x2B, 0x2B),
+            footer_bg: rgb(0xEA, 0xEA, 0xEA),
+            caption_hover: rgb(0xE5, 0xE5, 0xE5),
+            disabled: rgb(0x9E, 0x9E, 0x9E),
+            accent: rgb(0x00, 0x67, 0xC0),
+            primary: rgb(0x00, 0x67, 0xC0),
+            primary_hover: rgb(0x16, 0x72, 0xC4),
+            primary_pressed: rgb(0x00, 0x54, 0x9E),
             primary_ink: rgb(0xFF, 0xFF, 0xFF),
-            track: rgb(0xDC, 0xDC, 0xDC),
-            off: rgb(0x66, 0x66, 0x66),
+            track: rgb(0xBF, 0xBF, 0xBF),
+            off: rgb(0x75, 0x75, 0x75),
         }
+    };
+    if let Some((primary, hover, pressed, ink)) =
+        custom_accent.and_then(|rgb_val| derive_fluent_accent(rgb_val, dark, colors.surface))
+    {
+        colors.accent = primary;
+        colors.primary = primary;
+        colors.primary_hover = hover;
+        colors.primary_pressed = pressed;
+        colors.primary_ink = ink;
     }
+    colors
 }
 
 pub fn system_transparency_enabled() -> bool {

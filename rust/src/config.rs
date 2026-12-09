@@ -248,9 +248,20 @@ impl SystemTheme {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceStyle {
-    #[default]
+    /// Legacy alias kept only so existing config files deserialize cleanly;
+    /// normalized to `Fluent` on decode.
     Classic,
+    #[default]
     Fluent,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelMaterial {
+    Solid,
+    Acrylic,
+    #[default]
+    Mica,
+    MicaAlt,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -742,6 +753,7 @@ pub struct Config {
     pub panel_idle_release: bool,
     pub theme: Theme,
     pub interface_style: InterfaceStyle,
+    pub panel_material: PanelMaterial,
     pub interface_motion: bool,
     pub tray_material: TrayMaterial,
     pub tray_icon: TrayIconStyle,
@@ -794,6 +806,8 @@ pub struct Config {
     pub restore_brightness_on_reconnect: bool,
     pub dark_at: Time,
     pub light_at: Time,
+    pub simulated_off_guide_seen: bool,
+    pub physical_off_guide_seen: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -807,7 +821,8 @@ impl Default for Config {
             update_channel: UpdateChannel::Stable,
             panel_idle_release: true,
             theme: Theme::System,
-            interface_style: InterfaceStyle::Classic,
+            interface_style: InterfaceStyle::Fluent,
+            panel_material: PanelMaterial::Mica,
             interface_motion: true,
             tray_material: TrayMaterial::System,
             tray_icon: TrayIconStyle::Brand,
@@ -861,6 +876,8 @@ impl Default for Config {
                 minute: 0,
             },
             light_at: Time { hour: 7, minute: 0 },
+            simulated_off_guide_seen: false,
+            physical_off_guide_seen: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1047,6 +1064,9 @@ impl Config {
         {
             cfg.physical_hotkey = None;
         }
+        // Classic interface style has been retired; normalize all configs to
+        // Windows 11 Fluent so legacy files migrate transparently.
+        cfg.interface_style = InterfaceStyle::Fluent;
         // Silent launch belongs to the startup command, never manual launch.
         cfg.extra.remove("silent_start");
         cfg.validate()?;
@@ -1737,5 +1757,39 @@ mod tests {
         let roundtrip = Config::decode(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(!roundtrip.hdr_auto_sdr);
         assert!(roundtrip.sdr_as_main_slider_for(&ddc_id));
+    }
+
+    #[test]
+    fn fluent_only_normalization_panel_material_and_guide_flags_persist() {
+        let defaults = Config::default();
+        assert_eq!(defaults.interface_style, InterfaceStyle::Fluent);
+        assert_eq!(defaults.panel_material, PanelMaterial::Mica);
+        assert_eq!(defaults.restore_mode, RestoreMode::Ready);
+        assert!(defaults.dim_internal);
+        assert!(!defaults.simulated_off_guide_seen);
+        assert!(!defaults.physical_off_guide_seen);
+
+        // Legacy classic configs decode cleanly and normalize to Fluent.
+        let legacy = Config::decode(r#"{"schema_version":1,"interface_style":"classic"}"#).unwrap();
+        assert_eq!(legacy.interface_style, InterfaceStyle::Fluent);
+        assert_eq!(legacy.panel_material, PanelMaterial::Mica);
+
+        for material in [
+            PanelMaterial::Solid,
+            PanelMaterial::Acrylic,
+            PanelMaterial::Mica,
+            PanelMaterial::MicaAlt,
+        ] {
+            let cfg = Config {
+                panel_material: material,
+                simulated_off_guide_seen: true,
+                physical_off_guide_seen: true,
+                ..Config::default()
+            };
+            let roundtrip = Config::decode(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(roundtrip.panel_material, material);
+            assert!(roundtrip.simulated_off_guide_seen);
+            assert!(roundtrip.physical_off_guide_seen);
+        }
     }
 }

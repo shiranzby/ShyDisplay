@@ -2,7 +2,7 @@
 use crate::{
     about as about_window, automation_editor, diagnostics_editor, display_editor, display_identify,
     display_picker::DisplayScope,
-    editor_ui, idle_environment, import_editor,
+    editor_ui, guide_dialog, idle_environment, import_editor,
     local_cli::{self, LocalCliArgs, LocalIntent, LocalOperation, LocalPresentation, LocalRequest},
     local_transport, osd, panel as p, preset_editor, profile_editor, sdr_editor, theme, tray_popup,
     tray_wheel, vcp_editor, vcp_hotkey_editor, vcp_worker,
@@ -627,6 +627,7 @@ struct PropertyActivity {
     ticket: u64,
     binding: Arc<AtomicBool>,
     editor: HWND,
+    device_id: String,
     is_write: bool,
 }
 
@@ -907,6 +908,7 @@ struct App {
     pending_staged_update: Option<updater::StagedUpdate>,
     pending_import: Option<(u64, twinkle_import::ImportPreview)>,
     vcp_editor: HWND,
+    vcp_cache: BTreeMap<String, vcp_editor::Update>,
     sdr_editor: HWND,
     property_activity: Option<PropertyActivity>,
     vcp_hotkey_editor: HWND,
@@ -915,6 +917,7 @@ struct App {
     automation_editor: HWND,
     preset_editor: HWND,
     osd: HWND,
+    guide_dialog: HWND,
     tray_open_pending: bool,
     tray_contents: Option<tray_popup::Contents>,
     system_theme_pending: Option<SystemThemeSource>,
@@ -994,6 +997,8 @@ struct App {
     tray_wheel: Option<tray_wheel::Listener>,
     tray_wheel_steps: tray_wheel::Steps,
     wheel_brightness_delta: i32,
+    live_wheel_percent: Option<u32>,
+    live_wheel_updated_ms: u64,
     tray_brightness_last_submit_ms: u64,
     announce_brightness: bool,
     desktop_mouse: Option<(
@@ -1058,6 +1063,7 @@ impl App {
     fn invalidate_display_snapshot(&mut self) {
         self.tray_contents = None;
         self.brightness_targets.clear();
+        self.vcp_cache.clear();
         clear_pending_slider_brightness(self);
         self.display_revision = self.display_revision.wrapping_add(1);
         self.profile_reconcile = true;
@@ -1083,6 +1089,10 @@ pub(crate) fn vcp_hotkey_editor_closed(hwnd: HWND) {
             }
         }
     });
+}
+
+pub(crate) fn cached_vcp_update(device_id: &str) -> Option<vcp_editor::Update> {
+    state(|s| s.vcp_cache.get(device_id).cloned()).flatten()
 }
 
 pub(crate) unsafe fn submit_vcp_editor(
@@ -1144,6 +1154,7 @@ fn submit_property(
             ticket,
             binding: Arc::clone(&binding),
             editor,
+            device_id: device_id.clone(),
             is_write: action.is_write(),
         });
         s.phase = "property";
@@ -3953,14 +3964,13 @@ fn feedback(message: impl Into<String>) {
     publish();
 }
 
-unsafe fn show_brightness_osd(message: &str) {
-    let Some((owner, old, theme, style, test, dir)) = state(|s| {
+unsafe fn show_brightness_osd_content(content: osd::OsdContent) {
+    let Some((owner, existing, theme, test, dir)) = state(|s| {
         (!s.opts.simulate_cli_server).then(|| {
             (
                 s.owner,
                 s.osd,
                 s.saved.theme,
-                s.saved.interface_style,
                 s.opts.test,
                 s.opts.dir.clone(),
             )
@@ -3969,14 +3979,106 @@ unsafe fn show_brightness_osd(message: &str) {
     .flatten() else {
         return;
     };
-    osd::close(old);
     let colors = theme::palette_for(
         theme.is_dark(theme::system_dark(test.then_some(&dir))),
-        style,
+        InterfaceStyle::Fluent,
         test,
     );
-    if let Ok(hwnd) = osd::show(owner, message, colors, test) {
+    if let Ok(hwnd) = osd::show_or_update(existing, owner, content, colors, test) {
         state(|s| s.osd = hwnd);
+    }
+}
+
+unsafe fn show_brightness_osd(message: &str) {
+    show_brightness_osd_content(osd::OsdContent::message(message, ""));
+}
+
+fn estimate_live_wheel_osd(s: &mut App, delta: i32, now: u64) -> Option<osd::OsdContent> {
+    if !s.saved.brightness_osd {
+        return None;
+    }
+    let locale = i18n::current();
+    let title = i18n::tr(locale, "屏幕亮度", "Brightness");
+    // Use the recently accumulated wheel target when scrolling rapidly so every
+    // notch updates smoothly (e.g. 50% -> 55% -> 60%) before DDC/WMI completes.
+    let base = s
+        .live_wheel_percent
+        .filter(|_| now.saturating_sub(s.live_wheel_updated_ms) < 2_000)
+        .or_else(|| {
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            if let Some(contents) = s.tray_contents.as_ref() {
+                for display in &contents.displays {
+                    sum += display.percent.min(100);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                for &percent in s.brightness_state.confirmed_percent.values() {
+                    sum += percent.min(100);
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| (sum + count / 2) / count)
+        });
+    if let Some(base) = base {
+        let next = (base as i32 + delta).clamp(0, 100) as u32;
+        s.live_wheel_percent = Some(next);
+        s.live_wheel_updated_ms = now;
+        let detail = if s.phase == "brightness" {
+            i18n::tr(locale, "同步中…", "Syncing…")
+        } else {
+            ""
+        };
+        Some(osd::OsdContent::brightness(title, next, detail))
+    } else {
+        let sign = if delta >= 0 { "+" } else { "" };
+        Some(osd::OsdContent::message(
+            format!("{title} {sign}{delta}%"),
+            i18n::tr(locale, "正在调整…", "Adjusting…"),
+        ))
+    }
+}
+
+fn confirmed_brightness_osd(writes: &[BrightnessWrite]) -> Option<osd::OsdContent> {
+    let locale = i18n::current();
+    let title = i18n::tr(locale, "屏幕亮度", "Brightness");
+    let percents: Vec<u32> = writes
+        .iter()
+        .filter_map(|write| write.confirmed_percent)
+        .collect();
+    if percents.is_empty() {
+        return None;
+    }
+    let first = percents[0];
+    let all_same = percents.iter().all(|&p| p == first);
+    if all_same {
+        let hdr_detail = writes
+            .iter()
+            .find_map(|write| {
+                write
+                    .device_id
+                    .to_ascii_lowercase()
+                    .starts_with("hdr:")
+                    .then(|| {
+                        let raw = sog::sdr_white::MIN_RAW
+                            + (sog::sdr_white::MAX_RAW - sog::sdr_white::MIN_RAW) * first.min(100)
+                                / 100;
+                        let nits = sog::sdr_white::raw_to_nits(raw);
+                        format!("HDR · {nits} nit")
+                    })
+            })
+            .unwrap_or_default();
+        Some(osd::OsdContent::brightness(title, first, hdr_detail))
+    } else {
+        let avg = (percents.iter().copied().sum::<u32>() + percents.len() as u32 / 2)
+            / percents.len() as u32;
+        let detail = percents
+            .iter()
+            .map(|p| format!("{p}%"))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        Some(osd::OsdContent::brightness(title, avg, detail))
     }
 }
 
@@ -5509,8 +5611,10 @@ unsafe fn panel_command(wparam: WPARAM, source: HWND) {
             p::AUTO_INSTALL_UPDATES => cfg.auto_install_updates = checked(id),
             p::UPDATE_CHANNEL_STABLE => cfg.update_channel = UpdateChannel::Stable,
             p::UPDATE_CHANNEL_PREVIEW => cfg.update_channel = UpdateChannel::Preview,
-            p::STYLE_CLASSIC => cfg.interface_style = InterfaceStyle::Classic,
-            p::STYLE_FLUENT => cfg.interface_style = InterfaceStyle::Fluent,
+            p::PANEL_MATERIAL_SOLID => cfg.panel_material = PanelMaterial::Solid,
+            p::PANEL_MATERIAL_ACRYLIC => cfg.panel_material = PanelMaterial::Acrylic,
+            p::PANEL_MATERIAL_MICA => cfg.panel_material = PanelMaterial::Mica,
+            p::PANEL_MATERIAL_MICA_ALT => cfg.panel_material = PanelMaterial::MicaAlt,
             p::INTERFACE_MOTION => cfg.interface_motion = checked(id),
             p::MATERIAL_SYSTEM => cfg.tray_material = TrayMaterial::System,
             p::MATERIAL_SOLID => cfg.tray_material = TrayMaterial::Solid,
@@ -5848,11 +5952,95 @@ fn record_presentation(mut event: serde_json::Value) {
         let _ = storage::atomic_json(&path, &trace);
     }
 }
-unsafe fn toggle() {
-    if state(|s| !s.display_picker.0.is_null()).unwrap_or(false) {
+unsafe fn show_screen_off_guide(
+    kind: guide_dialog::GuideKind,
+    physical_key: Option<Hotkey>,
+    preview_only: bool,
+) {
+    let Some((existing, panel, cfg, test, dir)) = state(|s| {
+        (
+            s.guide_dialog,
+            s.settings,
+            s.saved.clone(),
+            s.opts.test,
+            s.opts.dir.clone(),
+        )
+    }) else {
+        return;
+    };
+    if !existing.0.is_null() && IsWindow(existing).as_bool() {
+        if !test {
+            let _ = SetForegroundWindow(existing);
+        }
         return;
     }
-    let desired = state(|s| s.desired).unwrap_or(false);
+    let dark = cfg.theme.is_dark(theme::system_dark(test.then_some(&dir)));
+    let colors = theme::palette_for(dark, InterfaceStyle::Fluent, test);
+    match guide_dialog::show(panel, kind, physical_key, &cfg, colors, test, preview_only) {
+        Ok(hwnd) => {
+            state(|s| s.guide_dialog = hwnd);
+        }
+        Err(_) if !preview_only => match kind {
+            guide_dialog::GuideKind::Simulated => request(Operation::Dark, true),
+            guide_dialog::GuideKind::Physical => execute_physical_request(physical_key),
+        },
+        Err(_) => {}
+    }
+}
+
+pub(crate) unsafe fn guide_dialog_finished(
+    hwnd: HWND,
+    kind: guide_dialog::GuideKind,
+    confirmed: bool,
+    physical_key: Option<Hotkey>,
+) {
+    state(|s| {
+        if s.guide_dialog == hwnd {
+            s.guide_dialog = HWND::default();
+        }
+    });
+    if !confirmed {
+        return;
+    }
+    let changed = state(|s| match kind {
+        guide_dialog::GuideKind::Simulated => {
+            let prev = s.saved.simulated_off_guide_seen;
+            s.saved.simulated_off_guide_seen = true;
+            s.draft.simulated_off_guide_seen = true;
+            !prev
+        }
+        guide_dialog::GuideKind::Physical => {
+            let prev = s.saved.physical_off_guide_seen;
+            s.saved.physical_off_guide_seen = true;
+            s.draft.physical_off_guide_seen = true;
+            !prev
+        }
+    })
+    .unwrap_or(false);
+    if changed {
+        save_draft();
+    }
+    match kind {
+        guide_dialog::GuideKind::Simulated => request(Operation::Dark, true),
+        guide_dialog::GuideKind::Physical => execute_physical_request(physical_key),
+    }
+}
+
+unsafe fn toggle() {
+    if state(|s| !s.display_picker.0.is_null() || !s.guide_dialog.0.is_null()).unwrap_or(false) {
+        return;
+    }
+    let (desired, need_guide) = state(|s| {
+        (
+            s.desired,
+            !s.desired && !s.opts.test && !s.saved.simulated_off_guide_seen,
+        )
+    })
+    .unwrap_or((false, false));
+    if need_guide {
+        show_screen_off_guide(guide_dialog::GuideKind::Simulated, None, false);
+        return;
+    }
     request(
         if desired {
             Operation::Light
@@ -5874,16 +6062,17 @@ fn physical_request_available(s: &App) -> bool {
             "light" | "recovery_failed" | "brightness_transition" | "idle"
         )
         && s.display_picker.0.is_null()
+        && s.guide_dialog.0.is_null()
         && (s.phase == "recovery_failed" || s.overlay.0.is_null())
         && s.physical_request.is_none()
 }
 
 unsafe fn request_physical(key: Option<Hotkey>) {
-    let Some((owner, blocked, disabled)) = state(|s| {
+    let Some((blocked, disabled, need_guide)) = state(|s| {
         (
-            s.owner,
             !physical_request_available(s),
             !s.opts.test && (s.opts.isolated || s.opts.restrict_id.is_some()),
+            !s.opts.test && !s.saved.physical_off_guide_seen,
         )
     }) else {
         return;
@@ -5896,6 +6085,17 @@ unsafe fn request_physical(key: Option<Hotkey>) {
         feedback("当前隔离会话不可执行真实物理熄屏");
         return;
     }
+    if need_guide {
+        show_screen_off_guide(guide_dialog::GuideKind::Physical, key, false);
+        return;
+    }
+    execute_physical_request(key);
+}
+
+unsafe fn execute_physical_request(key: Option<Hotkey>) {
+    let Some(owner) = state(|s| s.owner) else {
+        return;
+    };
     close_display_ids();
     if SetTimer(owner, TIMER_PHYSICAL, 300, None) == 0 {
         feedback("无法安排物理熄屏，请重试");
@@ -6972,7 +7172,7 @@ unsafe fn show_vcp_editor() {
     match vcp_editor::show(panel, &displays, &cfg, colors, test) {
         Ok(hwnd) => {
             state(|s| s.vcp_editor = hwnd);
-            vcp_editor::refresh(hwnd);
+            vcp_editor::load_or_refresh(hwnd);
         }
         Err(error) => feedback(error),
     }
@@ -9084,13 +9284,14 @@ unsafe fn flush_pending_brightness_with(force: bool) {
             }
         }
         if wheel != 0 {
-            on_wheel_step(wheel);
+            on_wheel_step(wheel, false);
         }
     }
 }
 
-unsafe fn on_wheel_step(delta: i32) {
-    let send = state(|s| {
+unsafe fn on_wheel_step(delta: i32, from_user: bool) {
+    let now = GetTickCount64();
+    let (send, live_osd) = state(|s| {
         if !s.saved.tray_wheel_enabled
             || !s.ready
             || s.exiting
@@ -9099,15 +9300,22 @@ unsafe fn on_wheel_step(delta: i32) {
             || s.desired
             || s.physical_request.is_some()
         {
-            return false;
+            return (false, None);
         }
+        let live_osd = from_user
+            .then(|| estimate_live_wheel_osd(s, delta, now))
+            .flatten();
         if s.phase == "brightness" {
             s.wheel_brightness_delta = (s.wheel_brightness_delta + delta).clamp(-100, 100);
-            return false;
+            return (false, live_osd);
         }
-        matches!(s.phase, "light" | "brightness_transition" | "idle")
+        let allowed = matches!(s.phase, "light" | "brightness_transition" | "idle");
+        (allowed, allowed.then_some(live_osd).flatten())
     })
-    .unwrap_or(false);
+    .unwrap_or((false, None));
+    if let Some(content) = live_osd {
+        show_brightness_osd_content(content);
+    }
     if send {
         request_tray_brightness_step(delta);
     }
@@ -9153,12 +9361,13 @@ unsafe fn receive_reports() {
                     }
                     Some((
                         active.editor,
+                        active.device_id,
                         !active.binding.load(Ordering::Acquire),
                         active.is_write,
                     ))
                 })
                 .flatten();
-                if let Some((editor, invalidated, is_write)) = finished {
+                if let Some((editor, device_id, invalidated, is_write)) = finished {
                     let write_succeeded = is_write && update.succeeded();
                     if invalidated {
                         if editor.0.is_null() || update.pending() {
@@ -9167,11 +9376,19 @@ unsafe fn receive_reports() {
                         request_display_snapshot();
                     } else {
                         match update {
-                            PropertyUpdate::Vcp(update)
+                            PropertyUpdate::Vcp(update) => {
+                                if update.report.is_ok() {
+                                    state(|s| {
+                                        s.vcp_cache.insert(device_id.clone(), update.clone());
+                                    });
+                                }
                                 if state(|s| s.vcp_editor == editor).unwrap_or(false)
-                                    && IsWindow(editor).as_bool() =>
-                            {
-                                vcp_editor::complete(editor, ticket, update);
+                                    && IsWindow(editor).as_bool()
+                                {
+                                    vcp_editor::complete(editor, ticket, update);
+                                } else {
+                                    feedback(update.message);
+                                }
                             }
                             PropertyUpdate::Sdr(update)
                                 if state(|s| s.sdr_editor == editor).unwrap_or(false)
@@ -9960,15 +10177,18 @@ unsafe fn receive_reports() {
                             message.push_str(&format!("；亮度已确认，但目标保存失败：{error}"));
                         }
                         tray_popup::confirm(popup, &result.writes, &message, &queued_references);
-                        if announce && result.confirmed_count() != 0 {
-                            let label = result
-                                .writes
-                                .iter()
-                                .filter_map(|write| write.confirmed_percent)
-                                .map(|percent| format!("{percent}%"))
-                                .collect::<Vec<_>>()
-                                .join(" / ");
-                            show_brightness_osd(&format!("亮度 {label}"));
+                        let more_wheel_queued =
+                            state(|s| s.wheel_brightness_delta != 0).unwrap_or(false);
+                        if !more_wheel_queued {
+                            if let Some(content) = confirmed_brightness_osd(&result.writes) {
+                                state(|s| {
+                                    s.live_wheel_percent = content.percent;
+                                    s.live_wheel_updated_ms = GetTickCount64();
+                                });
+                                if announce {
+                                    show_brightness_osd_content(content);
+                                }
+                            }
                         }
                         feedback(message);
                     }
@@ -10518,7 +10738,7 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
             })
             .unwrap_or(0);
             if delta != 0 {
-                on_wheel_step(delta);
+                on_wheel_step(delta, true);
             }
             LRESULT(0)
         }
@@ -10529,6 +10749,19 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
         })),
         WM_LOCAL_CLI => {
             run_queued_local_command(h);
+            LRESULT(0)
+        }
+        value if value == WM_APP + 33 && state(|s| s.opts.test).unwrap_or(false) => {
+            match wparam.0 {
+                1 => show_brightness_osd_content(osd::OsdContent::brightness(
+                    "屏幕亮度",
+                    72,
+                    "HDR · 260 nit",
+                )),
+                2 => show_screen_off_guide(guide_dialog::GuideKind::Simulated, None, true),
+                3 => show_screen_off_guide(guide_dialog::GuideKind::Physical, None, true),
+                _ => {}
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
@@ -11546,6 +11779,7 @@ pub fn run() -> Result<(), String> {
                 automation_editor: HWND::default(),
                 preset_editor: HWND::default(),
                 osd: HWND::default(),
+                guide_dialog: HWND::default(),
                 tray_open_pending: false,
                 tray_contents: None,
                 system_theme_pending: None,
@@ -11565,6 +11799,7 @@ pub fn run() -> Result<(), String> {
                 pending_staged_update: None,
                 pending_import: None,
                 vcp_editor: HWND::default(),
+                vcp_cache: BTreeMap::new(),
                 sdr_editor: HWND::default(),
                 property_activity: None,
                 vcp_hotkey_editor: HWND::default(),
@@ -11644,6 +11879,8 @@ pub fn run() -> Result<(), String> {
                 tray_wheel: None,
                 tray_wheel_steps: tray_wheel::Steps::default(),
                 wheel_brightness_delta: 0,
+                live_wheel_percent: None,
+                live_wheel_updated_ms: 0,
                 tray_brightness_last_submit_ms: 0,
                 announce_brightness: false,
                 desktop_mouse: None,

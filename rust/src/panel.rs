@@ -61,10 +61,12 @@ pub const HEADER_THEME_TOGGLE: i32 = 2099;
 pub const THEME_LIGHT: i32 = 2111;
 pub const THEME_DARK: i32 = 2112;
 pub const THEME_SYSTEM: i32 = 2113;
-pub const STYLE_CLASSIC: i32 = 2114;
-pub const STYLE_FLUENT: i32 = 2115;
 pub const SYSTEM_THEME_LIGHT: i32 = 2116;
 pub const SYSTEM_THEME_DARK: i32 = 2117;
+pub const PANEL_MATERIAL_SOLID: i32 = 2118;
+pub const PANEL_MATERIAL_ACRYLIC: i32 = 2119;
+pub const PANEL_MATERIAL_MICA: i32 = 2120;
+pub const PANEL_MATERIAL_MICA_ALT: i32 = 2121;
 pub const DESKTOP_ENABLED: i32 = 2131;
 pub const DESKTOP_HOTKEY: i32 = 2132;
 pub const DESKTOP_DOUBLE: i32 = 2133;
@@ -396,14 +398,29 @@ unsafe fn visibility_batch(parent: HWND, controls: &[(i32, HWND)], visible: &[HW
 struct Buffer {
     handle: isize,
     dc: HDC,
+    alpha: bool,
 }
 impl Buffer {
-    unsafe fn begin(target: HDC, area: &RECT) -> Self {
+    unsafe fn begin(target: HDC, area: &RECT, alpha: bool) -> Self {
         let mut dc = HDC::default();
-        let handle = BeginBufferedPaint(target, area, BPBF_COMPATIBLEBITMAP, None, &mut dc);
+        let format = if alpha {
+            BPBF_TOPDOWNDIB
+        } else {
+            BPBF_COMPATIBLEBITMAP
+        };
+        let handle = BeginBufferedPaint(target, area, format, None, &mut dc);
+        if handle != 0 && alpha {
+            let _ = BufferedPaintClear(handle, Some(area));
+        }
         Self {
             handle,
             dc: if handle == 0 { target } else { dc },
+            alpha: handle != 0 && alpha,
+        }
+    }
+    unsafe fn mark_opaque(&self, area: RECT) {
+        if self.alpha && area.right > area.left && area.bottom > area.top {
+            let _ = BufferedPaintSetAlpha(self.handle, Some(&area), 255);
         }
     }
 }
@@ -461,7 +478,7 @@ impl Paint {
                 }
             }
         }
-        let buffer = Buffer::begin(target, &ps.rcPaint);
+        let buffer = Buffer::begin(target, &ps.rcPaint, p.backdrop_ready.get());
         let dc = buffer.dc;
         Self {
             hwnd,
@@ -508,6 +525,9 @@ struct Panel {
     control_brush: Cell<HBRUSH>,
     colors: Cell<theme::Palette>,
     theme: Cell<Theme>,
+    material: Cell<PanelMaterial>,
+    backdrop_ready: Cell<bool>,
+    glass_theme: Cell<HTHEME>,
     locale: Cell<Locale>,
     dark_state: Cell<bool>,
     update_checking: Cell<bool>,
@@ -536,6 +556,10 @@ impl Drop for Panel {
             let _ = DeleteObject(self.background.get());
             let _ = DeleteObject(self.layer_brush.get());
             let _ = DeleteObject(self.control_brush.get());
+            let glass_theme = self.glass_theme.replace(HTHEME::default());
+            if !glass_theme.is_invalid() {
+                let _ = CloseThemeData(glass_theme);
+            }
             if self.buffered {
                 let _ = BufferedPaintUnInit();
             }
@@ -636,29 +660,109 @@ impl Panel {
             RDW_INVALIDATE | RDW_NOCHILDREN,
         );
     }
-    unsafe fn apply_appearance(&self, mode: Theme, style: InterfaceStyle) {
-        self.theme.set(mode);
-        let previous = self.colors.get();
-        let dark = mode.is_dark(self.system_dark.get());
-        let colors = theme::palette_for(dark, style, self.test_mode);
-        if previous == colors {
+    fn dwm_margins(&self) -> MARGINS {
+        if self.backdrop_ready.get() {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 1,
+                cxRightWidth: 1,
+                cyTopHeight: 1,
+                cyBottomHeight: 1,
+            }
+        }
+    }
+    unsafe fn apply_backdrop(&self) {
+        let material = self.material.get();
+        let want_glass = !self.test_mode
+            && material != PanelMaterial::Solid
+            && theme::system_transparency_enabled();
+        let backdrop_type = if want_glass {
+            match material {
+                PanelMaterial::Solid => DWMSBT_NONE,
+                PanelMaterial::Mica => DWMSBT_MAINWINDOW,
+                PanelMaterial::Acrylic => DWMSBT_TRANSIENTWINDOW,
+                PanelMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
+            }
+        } else {
+            DWMSBT_NONE
+        };
+        let ok = DwmSetWindowAttribute(
+            self.root.get(),
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .is_ok();
+        let active = want_glass && ok;
+        self.backdrop_ready.set(active);
+        let margins = self.dwm_margins();
+        let _ = DwmExtendFrameIntoClientArea(self.root.get(), &margins);
+    }
+    unsafe fn draw_label_glass(
+        &self,
+        dc: HDC,
+        mut area: RECT,
+        text: &str,
+        f: HFONT,
+        color: COLORREF,
+        flags: DRAW_TEXT_FORMAT,
+    ) {
+        if !self.backdrop_ready.get() {
+            label(dc, area, text, f, color, flags);
             return;
         }
-        let style_changed = previous.style != style;
+        let mut htheme = self.glass_theme.get();
+        if htheme.is_invalid() {
+            htheme = OpenThemeData(self.root.get(), w!("Window"));
+            self.glass_theme.set(htheme);
+        }
+        if !htheme.is_invalid() {
+            let old = SelectObject(dc, f);
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let opts = DTTOPTS {
+                dwSize: size_of::<DTTOPTS>() as u32,
+                dwFlags: DTT_COMPOSITED | DTT_TEXTCOLOR,
+                crText: color,
+                ..Default::default()
+            };
+            let ok =
+                DrawThemeTextEx(htheme, dc, 0, 0, &utf16, flags, &mut area, Some(&opts)).is_ok();
+            SelectObject(dc, old);
+            if ok {
+                return;
+            }
+        }
+        label(dc, area, text, f, color, flags);
+    }
+    unsafe fn apply_appearance(&self, mode: Theme, material: PanelMaterial) {
+        self.theme.set(mode);
+        let previous = self.colors.get();
+        let previous_material = self.material.replace(material);
+        let previous_backdrop = self.backdrop_ready.get();
+        let dark = mode.is_dark(self.system_dark.get());
+        let colors = theme::palette_for(dark, InterfaceStyle::Fluent, self.test_mode);
+        let material_changed = previous_material != material;
+        let transparency_changed = !self.test_mode
+            && (material != PanelMaterial::Solid && theme::system_transparency_enabled())
+                != previous_backdrop;
+        if previous == colors && !material_changed && !transparency_changed {
+            return;
+        }
         self.colors.set(colors);
         let background = self.background.replace(CreateSolidBrush(colors.bg));
         let surface = self.surface.replace(CreateSolidBrush(colors.surface));
         let layer_brush = self.layer_brush.replace(CreateSolidBrush(colors.layer));
         let control_brush = self.control_brush.replace(CreateSolidBrush(colors.control));
-        if previous.dark != dark || style_changed {
+        if previous.dark != dark || material_changed || transparency_changed {
             self.window_theme();
         }
         self.sync_header_theme_button();
-        if style_changed && self.ready.get() {
-            let switching = self.switching.replace(true);
-            self.layout();
-            self.switching.set(switching);
-        }
         // State/brushes are current before any Win32 call can synchronously paint.
         let _ = RedrawWindow(
             self.root.get(),
@@ -714,6 +818,7 @@ impl Panel {
             (&border_color as *const COLORREF).cast(),
             size_of::<COLORREF>() as u32,
         );
+        self.apply_backdrop();
         let name = self.control_theme_name();
         let _ = SetWindowTheme(self.body.get(), name, PCWSTR::null());
         let controls = self.controls.borrow().clone();
@@ -856,15 +961,17 @@ impl Panel {
                 ]),
             },
             Row {
-                title: l("界面风格", "Interface style"),
+                title: l("面板材质", "Window backdrop"),
                 desc: l(
-                    "立即切换控件与分组样式",
-                    "Switch control and card visual style immediately",
+                    "窗口背景材质，需开启系统透明",
+                    "Window backdrop (requires transparency)",
                 ),
                 group: 2,
                 kind: RowKind::Choice(vec![
-                    (STYLE_CLASSIC, l("经典", "Classic"), 94),
-                    (STYLE_FLUENT, "Windows 11 Fluent", 182),
+                    (PANEL_MATERIAL_SOLID, l("纯色", "Solid"), 68),
+                    (PANEL_MATERIAL_ACRYLIC, l("亚克力", "Acrylic"), 82),
+                    (PANEL_MATERIAL_MICA, l("云母", "Mica"), 68),
+                    (PANEL_MATERIAL_MICA_ALT, l("云母 Alt", "Mica Alt"), 94),
                 ]),
             },
             Row {
@@ -2681,27 +2788,31 @@ impl Panel {
     unsafe fn paint_root(&self, hwnd: HWND) {
         let paint = Paint::begin(self);
         let dc = paint.dc;
+        let glass = self.backdrop_ready.get();
         let mut cr = RECT::default();
         let _ = GetClientRect(hwnd, &mut cr);
-        FillRect(dc, &cr, self.background.get());
+        if !glass {
+            FillRect(dc, &cr, self.background.get());
+        }
         let colors = self.colors.get();
         let fluent = colors.style == InterfaceStyle::Fluent;
         let fonts = self.fonts.borrow().clone();
         let s = |v| self.scale(v);
         let nav_w = self.nav_pane_width(cr.right);
+        let content_sheet = rect(
+            nav_w,
+            s(FLUENT_TITLEBAR_H),
+            (cr.right - nav_w).max(1),
+            (cr.bottom - s(FLUENT_TITLEBAR_H)).max(1),
+        );
+        let sheet_radius = s(8);
         if fluent {
             // WinUI 3 elevated content sheet (LayerFillColorDefault) with rounded
             // top-left corner and subtle 1px hairline dividing it from the Mica rail.
-            let content_sheet = rect(
-                nav_w,
-                s(FLUENT_TITLEBAR_H),
-                (cr.right - nav_w).max(1),
-                (cr.bottom - s(FLUENT_TITLEBAR_H)).max(1),
-            );
             if !crate::antialias::rounded_top_left_layer(
                 dc,
                 content_sheet,
-                s(8) as f32,
+                sheet_radius as f32,
                 colors.layer,
                 colors.layer_border,
             ) {
@@ -2713,12 +2824,27 @@ impl Panel {
                 let srect = window_rect_in(settings_btn, hwnd);
                 let div_y = srect.top - s(8);
                 if div_y > s(FLUENT_TITLEBAR_H + 16) {
-                    let pen = CreatePen(PS_SOLID, 1, colors.line);
-                    let old = SelectObject(dc, pen);
-                    let _ = MoveToEx(dc, s(14), div_y, None);
-                    let _ = LineTo(dc, (nav_w - s(14)).max(s(16)), div_y);
-                    SelectObject(dc, old);
-                    let _ = DeleteObject(pen);
+                    if glass {
+                        let _ = crate::antialias::line_alpha(
+                            dc,
+                            (s(14) as f32, div_y as f32),
+                            ((nav_w - s(14)).max(s(16)) as f32, div_y as f32),
+                            if colors.dark {
+                                theme::rgb(255, 255, 255)
+                            } else {
+                                theme::rgb(0, 0, 0)
+                            },
+                            if colors.dark { 22 } else { 18 },
+                            1.0,
+                        );
+                    } else {
+                        let pen = CreatePen(PS_SOLID, 1, colors.line);
+                        let old = SelectObject(dc, pen);
+                        let _ = MoveToEx(dc, s(14), div_y, None);
+                        let _ = LineTo(dc, (nav_w - s(14)).max(s(16)), div_y);
+                        SelectObject(dc, old);
+                        let _ = DeleteObject(pen);
+                    }
                 }
             }
         }
@@ -2734,7 +2860,7 @@ impl Panel {
                     colors.ink,
                     Some(colors.accent),
                 );
-                label(
+                self.draw_label_glass(
                     dc,
                     rect(s(40), 0, s(260), s(FLUENT_TITLEBAR_H)),
                     "ShyDisplay",
@@ -2960,6 +3086,26 @@ impl Panel {
             }
             let _ = RestoreDC(dc, saved);
         }
+        if glass {
+            if let Some(buffer) = paint.buffer.as_ref() {
+                // Keep GDI-drawn content inside the elevated right content sheet
+                // fully opaque while leaving the rounded top-left corner's exact
+                // GDI+ premultiplied alpha intact over the live DWM backdrop.
+                let corner = sheet_radius.max(1);
+                buffer.mark_opaque(RECT {
+                    left: content_sheet.left + corner,
+                    top: content_sheet.top,
+                    right: content_sheet.right,
+                    bottom: (content_sheet.top + corner).min(content_sheet.bottom),
+                });
+                buffer.mark_opaque(RECT {
+                    left: content_sheet.left,
+                    top: (content_sheet.top + corner).min(content_sheet.bottom),
+                    right: content_sheet.right,
+                    bottom: content_sheet.bottom,
+                });
+            }
+        }
     }
 }
 
@@ -3064,6 +3210,9 @@ unsafe fn create_with_show(
         control_brush: Cell::new(control_brush),
         colors: Cell::new(colors),
         theme: Cell::new(config.theme),
+        material: Cell::new(config.panel_material),
+        backdrop_ready: Cell::new(false),
+        glass_theme: Cell::new(HTHEME::default()),
         locale: Cell::new(locale),
         dark_state: Cell::new(false),
         update_checking: Cell::new(false),
@@ -3277,7 +3426,7 @@ pub unsafe fn system_theme_changed(hwnd: HWND, dark: bool) {
     if let Some(p) = data(hwnd) {
         p.system_dark.set(dark);
         p.sync_system_theme_buttons();
-        p.apply_appearance(p.theme.get(), p.colors.get().style);
+        p.apply_appearance(p.theme.get(), p.material.get());
         p.sync_header_theme_button();
     }
 }
@@ -3345,7 +3494,7 @@ pub unsafe fn sync(hwnd: HWND, cfg: &Config, force: bool) {
     let locale_changed = p.locale.get() != locale;
     p.syncing.set(true);
     p.apply_locale(locale);
-    p.apply_appearance(cfg.theme, cfg.interface_style);
+    p.apply_appearance(cfg.theme, cfg.panel_material);
     p.sync_system_theme_buttons();
     for (id, on) in [
         (EXT, cfg.dim_external),
@@ -3421,10 +3570,21 @@ pub unsafe fn sync(hwnd: HWND, cfg: &Config, force: bool) {
         (THEME_DARK, cfg.theme == Theme::Dark),
         (THEME_SYSTEM, cfg.theme == Theme::System),
         (
-            STYLE_CLASSIC,
-            cfg.interface_style == InterfaceStyle::Classic,
+            PANEL_MATERIAL_SOLID,
+            cfg.panel_material == PanelMaterial::Solid,
         ),
-        (STYLE_FLUENT, cfg.interface_style == InterfaceStyle::Fluent),
+        (
+            PANEL_MATERIAL_ACRYLIC,
+            cfg.panel_material == PanelMaterial::Acrylic,
+        ),
+        (
+            PANEL_MATERIAL_MICA,
+            cfg.panel_material == PanelMaterial::Mica,
+        ),
+        (
+            PANEL_MATERIAL_MICA_ALT,
+            cfg.panel_material == PanelMaterial::MicaAlt,
+        ),
         (TRAY_INLINE_CONTROLS, cfg.tray_inline_controls),
         (GAMMA_DIM_ENABLED, cfg.gamma_dim.enabled),
         (ALS_ENABLED, cfg.ambient_light.enabled),
@@ -4216,12 +4376,7 @@ unsafe extern "system" fn root_proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) 
             DefWindowProcW(h, m, wparam, l)
         }
         WM_ACTIVATE => {
-            let margins = MARGINS {
-                cxLeftWidth: 1,
-                cxRightWidth: 1,
-                cyTopHeight: 1,
-                cyBottomHeight: 1,
-            };
+            let margins = p.dwm_margins();
             let _ = DwmExtendFrameIntoClientArea(h, &margins);
             if wparam.0 & 0xffff == WA_INACTIVE as usize {
                 let _ = PostMessageW(p.owner, app::WM_CANCEL_CAPTURE, WPARAM(0), LPARAM(0));
@@ -4785,7 +4940,8 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             | NAV_SETTINGS
     );
     let in_body = GetParent(h).ok() == Some(p.body.get());
-    if !in_body {
+    let on_glass = p.backdrop_ready.get() && (caption || is_nav);
+    if !in_body && !on_glass {
         FillRect(
             dc,
             &r,
@@ -4842,7 +4998,49 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             } else {
                 None
             };
-            if let Some(fill) = pill_fill {
+            if on_glass {
+                let tint = if colors.dark {
+                    theme::rgb(255, 255, 255)
+                } else {
+                    theme::rgb(0, 0, 0)
+                };
+                let alpha = if active {
+                    if down {
+                        if colors.dark {
+                            14
+                        } else {
+                            12
+                        }
+                    } else if colors.dark {
+                        22
+                    } else {
+                        16
+                    }
+                } else if down {
+                    if colors.dark {
+                        12
+                    } else {
+                        10
+                    }
+                } else if hot {
+                    if colors.dark {
+                        16
+                    } else {
+                        11
+                    }
+                } else {
+                    0
+                };
+                if alpha > 0 {
+                    let _ = crate::antialias::shape_alpha(
+                        dc,
+                        r,
+                        s(5) as f32,
+                        Some((tint, alpha)),
+                        None,
+                    );
+                }
+            } else if let Some(fill) = pill_fill {
                 let _ = crate::antialias::shape(dc, r, s(5) as f32, Some(fill), None, false);
             }
             if active {
@@ -4881,7 +5079,7 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             );
             if !compact {
                 let text_left = s(42);
-                label(
+                p.draw_label_glass(
                     dc,
                     rect(text_left, 0, (r.right - text_left - s(8)).max(1), r.bottom),
                     &text(h),
@@ -4932,8 +5130,10 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             | THEME_SYSTEM
             | SYSTEM_THEME_LIGHT
             | SYSTEM_THEME_DARK
-            | STYLE_CLASSIC
-            | STYLE_FLUENT
+            | PANEL_MATERIAL_SOLID
+            | PANEL_MATERIAL_ACRYLIC
+            | PANEL_MATERIAL_MICA
+            | PANEL_MATERIAL_MICA_ALT
             | MATERIAL_SYSTEM
             | MATERIAL_SOLID
             | TRAY_ICON_BRAND
@@ -5076,7 +5276,32 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             let _ = InflateRect(&mut face, -s(2), -s(2));
         }
         if caption {
-            if fill != colors.bg {
+            if on_glass {
+                if hot {
+                    if control_id == CLOSE {
+                        let _ = crate::antialias::shape_alpha(
+                            dc,
+                            face,
+                            0.0,
+                            Some((theme::rgb(0xC4, 0x2B, 0x1C), 255)),
+                            None,
+                        );
+                    } else {
+                        let tint = if colors.dark {
+                            theme::rgb(255, 255, 255)
+                        } else {
+                            theme::rgb(0, 0, 0)
+                        };
+                        let _ = crate::antialias::shape_alpha(
+                            dc,
+                            face,
+                            0.0,
+                            Some((tint, if colors.dark { 22 } else { 14 })),
+                            None,
+                        );
+                    }
+                }
+            } else if fill != colors.bg {
                 let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
                 SetDCBrushColor(dc, fill);
                 FillRect(dc, &face, brush);
@@ -5185,6 +5410,15 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
                 s(14) as f32,
                 ink,
                 None,
+            );
+        } else if on_glass {
+            p.draw_label_glass(
+                dc,
+                r,
+                &text(h),
+                if caption { font_caption } else { font_body },
+                ink,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         } else {
             label(

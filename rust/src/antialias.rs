@@ -247,6 +247,94 @@ pub unsafe fn shape(
     })
 }
 
+/// Draw a rounded rectangle with explicit per-channel alpha (0..=255) for
+/// premultiplied DWM glass / Mica / Acrylic surfaces.
+pub unsafe fn shape_alpha(
+    dc: HDC,
+    area: RECT,
+    radius: f32,
+    fill: Option<(COLORREF, u8)>,
+    border: Option<(COLORREF, u8)>,
+) -> bool {
+    let width = i64::from(area.right) - i64::from(area.left);
+    let height = i64::from(area.bottom) - i64::from(area.top);
+    if dc.0.is_null() || width <= 0 || height <= 0 || !radius.is_finite() {
+        return false;
+    }
+    if fill.is_none() && border.is_none() {
+        return true;
+    }
+    let inset = if border.is_some() { 0.5 } else { 0.0 };
+    let (x, y) = (area.left as f32 + inset, area.top as f32 + inset);
+    let (width, height) = (width as f32 - 2.0 * inset, height as f32 - 2.0 * inset);
+    if width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    with_graphics(dc, |g, cf| {
+        let brush = match fill {
+            Some((color, alpha)) => Some(make_brush(color, alpha, cf)?),
+            None => None,
+        };
+        let pen = match border {
+            Some((color, alpha)) => {
+                let mut p = Resource::new(gp::GdipDeletePen, cf);
+                checked(gp::GdipCreatePen1(
+                    argb_alpha(color, alpha),
+                    1.0,
+                    gp::UnitPixel,
+                    &mut p.ptr,
+                ))?;
+                if p.ptr.is_null() {
+                    return None;
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let mut path = Resource::new(gp::GdipDeletePath, cf);
+        checked(gp::GdipCreatePath(gp::FillModeWinding, &mut path.ptr))?;
+        if path.ptr.is_null() {
+            return None;
+        }
+        add_rounded_rect_path(path.ptr, x, y, width, height, radius)?;
+        if let Some(brush) = brush.as_ref() {
+            checked(gp::GdipFillPath(g, brush.ptr.cast(), path.ptr))?;
+        }
+        if let Some(pen) = pen.as_ref() {
+            checked(gp::GdipDrawPath(g, pen.ptr, path.ptr))?;
+        }
+        Some(())
+    })
+}
+
+/// Draw a premultiplied antialiased line (safe on DWM glass surfaces).
+pub unsafe fn line_alpha(
+    dc: HDC,
+    start: (f32, f32),
+    end: (f32, f32),
+    color: COLORREF,
+    alpha: u8,
+    width: f32,
+) -> bool {
+    if dc.0.is_null() || width <= 0.0 {
+        return false;
+    }
+    with_graphics(dc, |g, cf| {
+        let mut pen = Resource::new(gp::GdipDeletePen, cf);
+        checked(gp::GdipCreatePen1(
+            argb_alpha(color, alpha),
+            width,
+            gp::UnitPixel,
+            &mut pen.ptr,
+        ))?;
+        if pen.ptr.is_null() {
+            return None;
+        }
+        checked(gp::GdipDrawLine(g, pen.ptr, start.0, start.1, end.0, end.1))?;
+        Some(())
+    })
+}
+
 /// Draw a WinUI 3 elevated rounded control surface with directional elevation
 /// bevel (`ControlElevationBorderBrush`: subtle darker bottom edge in Light
 /// mode, subtle brighter top light-catch edge in Dark mode).

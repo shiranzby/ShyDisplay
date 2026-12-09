@@ -59,6 +59,7 @@ pub(crate) struct Command {
 
 /// Writable controls are explicitly enabled by the worker. `pending` carries
 /// codes that can be recovered even when the current capability query fails.
+#[derive(Clone)]
 pub(crate) struct Update {
     pub(crate) report: Result<VcpReport, String>,
     pub(crate) writable: Vec<u8>,
@@ -1271,8 +1272,35 @@ unsafe fn submit(hwnd: HWND, state: &Editor, request: Request) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) unsafe fn refresh(hwnd: HWND) {
     if let Some(state) = editor(hwnd) {
+        submit(hwnd, &state, Request::Refresh);
+    }
+}
+
+pub(crate) unsafe fn load_or_refresh(hwnd: HWND) {
+    let Some(state) = editor(hwnd) else {
+        return;
+    };
+    let Some((device_id, _)) = state.displays.get(state.current.get()) else {
+        return;
+    };
+    if let Some(mut cached) = app::cached_vcp_update(device_id) {
+        let locale = i18n::current();
+        cached.message = tr(
+            locale,
+            "已从缓存加载（0 ms），点击「刷新」可重新读取显示器。",
+            "Loaded from cache (0 ms). Click Refresh to re-read monitor.",
+        )
+        .into();
+        state.request.set(None);
+        state.update.replace(Some(cached));
+        render(hwnd, &state, true);
+        if !state.closing.get() && state.modal.get() && GetFocus().0.is_null() {
+            let _ = SetFocus(control(hwnd, DISPLAY));
+        }
+    } else {
         submit(hwnd, &state, Request::Refresh);
     }
 }
@@ -1456,10 +1484,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 if (0..state.displays.len() as isize).contains(&index) {
                     state.current.set(index as usize);
                     state.custom_code.set(None);
-                    state.update.replace(None);
-                    set_text(control(hwnd, IDENTITY), &state.displays[index as usize].0);
-                    render(hwnd, &state, true);
-                    submit(hwnd, &state, Request::Refresh);
+                    let device_id = state.displays[index as usize].0.clone();
+                    set_text(control(hwnd, IDENTITY), &device_id);
+                    if let Some(mut cached) = app::cached_vcp_update(&device_id) {
+                        let locale = i18n::current();
+                        cached.message = tr(
+                            locale,
+                            "已从缓存加载（0 ms），点击「刷新」可重新读取显示器。",
+                            "Loaded from cache (0 ms). Click Refresh to re-read monitor.",
+                        )
+                        .into();
+                        state.update.replace(Some(cached));
+                        render(hwnd, &state, true);
+                    } else {
+                        state.update.replace(None);
+                        render(hwnd, &state, true);
+                        submit(hwnd, &state, Request::Refresh);
+                    }
                 }
             } else if (id, notification) == (CUSTOM_PICKER, CBN_SELCHANGE) {
                 select_custom(hwnd, &state);

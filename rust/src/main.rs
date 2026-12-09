@@ -11,6 +11,7 @@ mod display_editor;
 mod display_identify;
 mod display_picker;
 mod editor_ui;
+mod guide_dialog;
 mod idle_environment;
 mod import_editor;
 mod local_cli;

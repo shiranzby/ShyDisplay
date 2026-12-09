@@ -89,7 +89,10 @@ const WM_CHECK_ACTIVATION: u32 = WM_APP + 2;
 const TIMER_OPEN: usize = 1;
 const TIMER_CHECK_ACTIVATION: usize = 2;
 const ACTIVATION_SETTLE_MS: u32 = 32;
-const OPEN_DURATION: Duration = Duration::from_millis(128);
+const OPEN_DURATION: Duration = Duration::from_millis(220);
+const OPEN_FADE_DURATION: Duration = Duration::from_millis(135);
+const OPEN_TRAVEL_DIP: i32 = 26;
+const OPEN_TICK_MS: u32 = 10;
 
 struct Row {
     display: Display,
@@ -405,8 +408,11 @@ struct Placement {
 
 impl Placement {
     fn opening_bounds(self, area: RECT, dpi: u32, elapsed: Duration) -> RECT {
-        let remaining = 1.0 - (elapsed.as_secs_f32() / OPEN_DURATION.as_secs_f32()).min(1.0);
-        let offset = (pixels(WORK_MARGIN, dpi) as f32 * remaining.powi(3)).round() as i32;
+        let progress = (elapsed.as_secs_f32() / OPEN_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        // WinUI 3 exponential-like decelerate (quartic ease-out): brisk emergence
+        // from the taskbar edge with a long, cushioned settle into final bounds.
+        let remaining = (1.0 - progress).powi(4);
+        let offset = (pixels(OPEN_TRAVEL_DIP, dpi) as f32 * remaining).round() as i32;
         let (dx, dy) = self.edge.toward_anchor(offset);
         let width = self.bounds.right - self.bounds.left;
         let height = self.bounds.bottom - self.bounds.top;
@@ -416,6 +422,31 @@ impl Placement {
             width,
             height,
         )
+    }
+}
+
+fn opening_alpha(elapsed: Duration) -> u8 {
+    let progress = (elapsed.as_secs_f32() / OPEN_FADE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+    // Smooth ease-out opacity ramp starting from subtle translucency (24 -> 255).
+    let eased = 1.0 - (1.0 - progress).powi(2);
+    (24.0 + eased * 231.0).round().clamp(0.0, 255.0) as u8
+}
+
+unsafe fn set_open_layered(hwnd: HWND, alpha: Option<u8>) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    match alpha {
+        Some(value) => {
+            if ex & WS_EX_LAYERED.0 == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), value, LWA_ALPHA);
+        }
+        None => {
+            if ex & WS_EX_LAYERED.0 != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as isize);
+            }
+        }
     }
 }
 
@@ -1544,7 +1575,7 @@ unsafe fn draw_button_surface(popup: &Popup, control: HWND, dc: HDC, id: i32) {
 }
 
 unsafe fn animate_open(hwnd: HWND, finish: bool) {
-    let bounds = {
+    let (bounds, alpha) = {
         let Some(popup) = popup_ptr(hwnd).as_mut() else {
             return;
         };
@@ -1555,11 +1586,16 @@ unsafe fn animate_open(hwnd: HWND, finish: bool) {
         if finish || elapsed >= OPEN_DURATION {
             popup.open_started = None;
             let _ = KillTimer(hwnd, TIMER_OPEN);
-            place.bounds
+            (place.bounds, None)
         } else {
-            place.opening_bounds(popup.monitor, popup.dpi, elapsed)
+            let alpha = opening_alpha(elapsed);
+            (
+                place.opening_bounds(popup.monitor, popup.dpi, elapsed),
+                (alpha < 255).then_some(alpha),
+            )
         }
     };
+    set_open_layered(hwnd, alpha);
     // Moving an already-painted DWM popup does not require repainting its
     // client surface; SWP_NOREDRAW prevents frame-by-frame motion flicker.
     let _ = SetWindowPos(
@@ -2386,10 +2422,12 @@ pub unsafe fn show(
         );
         if let Some(popup) = popup_ptr(hwnd).as_mut() {
             if popup.open_started.is_some() {
-                if SetTimer(hwnd, TIMER_OPEN, 16, None) != 0 {
+                if SetTimer(hwnd, TIMER_OPEN, OPEN_TICK_MS, None) != 0 {
                     popup.open_started = Some(Instant::now());
+                    set_open_layered(hwnd, Some(opening_alpha(Duration::ZERO)));
                 } else {
                     popup.open_started = None;
+                    set_open_layered(hwnd, None);
                     if let Some(place) = popup.placed {
                         let _ = SetWindowPos(
                             hwnd,
@@ -3068,12 +3106,14 @@ mod tests {
                 edge,
             };
             let first = place.opening_bounds(area, 144, Duration::ZERO);
-            let eased = place.opening_bounds(area, 144, Duration::from_millis(64));
-            let (dx, dy) = edge.toward_anchor(9);
+            let eased = place.opening_bounds(area, 144, OPEN_DURATION / 2);
+            let full_offset = pixels(OPEN_TRAVEL_DIP, 144);
+            let (dx, dy) = edge.toward_anchor(full_offset);
             assert_eq!(first, rect(bounds.left + dx, bounds.top + dy, 570, 405));
+            let mid_offset = (full_offset as f32 * 0.5_f32.powi(4)).round() as i32;
             assert_eq!(
                 (eased.left - bounds.left, eased.top - bounds.top),
-                edge.toward_anchor(1),
+                edge.toward_anchor(mid_offset),
             );
             assert_eq!(place.opening_bounds(area, 144, OPEN_DURATION), bounds);
             assert_eq!(place.opening_bounds(area, 144, OPEN_DURATION * 2), bounds);
@@ -3088,6 +3128,17 @@ mod tests {
             left_edge.opening_bounds(area, 144, Duration::ZERO).left,
             area.left
         );
+    }
+
+    #[test]
+    fn opening_alpha_ramps_smoothly_to_opaque() {
+        let start = opening_alpha(Duration::ZERO);
+        let mid = opening_alpha(OPEN_FADE_DURATION / 2);
+        let end = opening_alpha(OPEN_FADE_DURATION);
+        assert!(start > 0 && start < 64);
+        assert!(mid > start && mid < 255);
+        assert_eq!(end, 255);
+        assert_eq!(opening_alpha(OPEN_DURATION), 255);
     }
 
     #[test]
