@@ -4,26 +4,32 @@
 //! after `show`, store its handle and call `refresh`. Dispatch requests to the
 //! worker and deliver each result to `complete` using its original ticket.
 
-use crate::{app, editor_ui, panel, theme::Palette, win::*};
+use crate::{
+    antialias::FluentIcon,
+    app,
+    editor_ui::{self, ButtonKind, SectionHeader},
+    panel,
+    theme::Palette,
+    win::*,
+};
 use sog::{
     config::{valid_display_id, Config},
+    i18n::{self, t, tr, Locale},
     native::DisplayInfo,
     vcp::{is_custom_vcp_code, VcpProperty, VcpReading, VcpReport},
 };
 use std::{
     cell::{Cell, RefCell},
-    mem::size_of,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
-use windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         UI::{
-            Controls::{SetWindowTheme, EM_SETLIMITTEXT},
+            Controls::{SetWindowTheme, EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
             WindowsAndMessaging::*,
@@ -67,17 +73,35 @@ const DETAILS: i32 = 343;
 const STATUS: i32 = 344;
 const REFRESH: i32 = 345;
 const RECOVER: i32 = 346;
+const SUBTITLE: i32 = 347;
 const INPUT_LABEL: i32 = 357;
 const INPUT_PICKER: i32 = 358;
 const INPUT_SWITCH: i32 = 359;
-const CUSTOM_LABEL: i32 = 363;
 const CUSTOM_PICKER: i32 = 360;
 const CUSTOM_VALUE: i32 = 361;
 const CUSTOM_APPLY: i32 = 362;
+const CUSTOM_LABEL: i32 = 363;
+
 const STATIC_LITERAL: WINDOW_STYLE = WINDOW_STYLE(0x0080); // SS_NOPREFIX
-const STYLE: WINDOW_STYLE =
-    WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_CONTROLPARENT.0);
+const STATIC_ELLIPSIS: WINDOW_STYLE = WINDOW_STYLE(0x4080); // SS_ENDELLIPSIS | SS_NOPREFIX
+const STATIC_STATUS: WINDOW_STYLE = WINDOW_STYLE(0x4280); // SS_ENDELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX
+const COMBO_STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_POPUP.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_THICKFRAME.0
+        | WS_MAXIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
+const EX_STYLE: WINDOW_EX_STYLE = WS_EX_CONTROLPARENT;
+
+const PREF_CLIENT_W: i32 = 580;
+const PREF_CLIENT_H: i32 = 520;
+const MIN_CLIENT_W: i32 = 480;
+const MIN_CLIENT_H: i32 = 450;
+
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
@@ -109,8 +133,13 @@ struct Editor {
     palette: Palette,
     background: HBRUSH,
     surface: HBRUSH,
+    control_brush: HBRUSH,
+    footer_brush: HBRUSH,
     title: Cell<HFONT>,
+    section_font: Cell<HFONT>,
     font: Cell<HFONT>,
+    hint_font: Cell<HFONT>,
+    mono_font: Cell<HFONT>,
     dpi: Cell<u32>,
     displays: Vec<(String, String)>,
     current: Cell<usize>,
@@ -126,8 +155,13 @@ impl Drop for Editor {
         unsafe {
             let _ = DeleteObject(self.background);
             let _ = DeleteObject(self.surface);
+            let _ = DeleteObject(self.control_brush);
+            let _ = DeleteObject(self.footer_brush);
             let _ = DeleteObject(self.title.get());
+            let _ = DeleteObject(self.section_font.get());
             let _ = DeleteObject(self.font.get());
+            let _ = DeleteObject(self.hint_font.get());
+            let _ = DeleteObject(self.mono_font.get());
         }
     }
 }
@@ -146,24 +180,61 @@ unsafe fn control(hwnd: HWND, id: i32) -> HWND {
     GetDlgItem(hwnd, id).unwrap_or_default()
 }
 
+fn scale_px(value: i32, dpi: u32) -> i32 {
+    editor_ui::scale(value, dpi)
+}
+
+unsafe fn mono_font(px: i32) -> HFONT {
+    // DEFAULT_CHARSET (1), CLEARTYPE_QUALITY (5), FIXED_PITCH | FF_MODERN (0x31).
+    CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0x31, w!("Consolas"))
+}
+
+fn property_label(property: VcpProperty, locale: Locale) -> &'static str {
+    match property {
+        VcpProperty::Contrast => tr(locale, "对比度", "Contrast"),
+        VcpProperty::Volume => tr(locale, "音量", "Volume"),
+        VcpProperty::PowerState => tr(locale, "电源状态", "Power state"),
+        VcpProperty::InputSource => tr(locale, "输入源", "Input source"),
+        VcpProperty::SdrWhiteLevel => tr(locale, "HDR/SDR 白级", "HDR/SDR white level"),
+        VcpProperty::Custom(_) => tr(locale, "自定义 VCP", "Custom VCP"),
+    }
+}
+
+/// Format an MCCS VCP 0x60 input source value with a human-friendly port name.
+fn mccs_input_label(code: u32, _locale: Locale) -> String {
+    match code {
+        0x01 => "VGA 1 (0x01)".into(),
+        0x02 => "VGA 2 (0x02)".into(),
+        0x03 => "DVI 1 (0x03)".into(),
+        0x04 => "DVI 2 (0x04)".into(),
+        0x0F => "DisplayPort 1 (0x0F)".into(),
+        0x10 => "DisplayPort 2 (0x10)".into(),
+        0x11 => "HDMI 1 (0x11)".into(),
+        0x12 => "HDMI 2 (0x12)".into(),
+        0x13 => "HDMI 3 (0x13)".into(),
+        0x14 => "HDMI 4 (0x14)".into(),
+        0x1B => "USB-C (0x1B)".into(),
+        _ => format!("0x{code:02X}"),
+    }
+}
+
 unsafe fn add(
     hwnd: HWND,
+    state: &Editor,
     id: i32,
     caption: &str,
     class: PCWSTR,
     style: WINDOW_STYLE,
-    area: RECT,
 ) -> Result<HWND, String> {
-    let state = editor(hwnd).ok_or("高级显示属性窗口尚未初始化")?;
     let child = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class,
         PCWSTR(wide(caption).as_ptr()),
         WS_CHILD | WS_VISIBLE | style,
-        area.left,
-        area.top,
-        area.right - area.left,
-        area.bottom - area.top,
+        0,
+        0,
+        10,
+        10,
         hwnd,
         HMENU(id as usize as *mut _),
         instance(),
@@ -176,9 +247,6 @@ unsafe fn add(
         WPARAM(state.font.get().0 as usize),
         LPARAM(0),
     );
-    if state.palette.dark {
-        let _ = SetWindowTheme(child, w!("DarkMode_Explorer"), PCWSTR::null());
-    }
     Ok(child)
 }
 
@@ -189,6 +257,7 @@ pub(crate) unsafe fn show(
     palette: Palette,
     test: bool,
 ) -> Result<HWND, String> {
+    let locale = i18n::current();
     let mut rows = Vec::<(String, String)>::new();
     for display in displays {
         if display.internal || !valid_display_id(&display.id) {
@@ -198,22 +267,30 @@ pub(crate) unsafe fn show(
             .iter()
             .any(|(id, _)| id.eq_ignore_ascii_case(&display.id))
         {
-            return Err("显示器身份重复，请刷新显示器后重试".into());
+            return Err(t(
+                "显示器身份重复，请刷新显示器后重试",
+                "Duplicate display identity. Refresh displays and try again.",
+            )
+            .into());
         }
-        let name = cfg
+        let custom = cfg
             .display_preference_for(&display.id)
-            .map(|preference| preference.name.as_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&display.name);
-        let index = display
-            .source
-            .rsplit("DISPLAY")
-            .next()
-            .unwrap_or(&display.source);
-        rows.push((display.id.clone(), format!("屏幕 {index} · {name}")));
+            .map(|preference| preference.name.as_str());
+        let label = editor_ui::display_friendly_name(
+            &display.name,
+            &display.source,
+            display.internal,
+            custom,
+            locale,
+        );
+        rows.push((display.id.clone(), label));
     }
     if rows.is_empty() {
-        return Err("高级显示属性需要已连接的外接显示器".into());
+        return Err(t(
+            "高级显示属性需要已连接的外接显示器",
+            "Advanced Display Properties requires a connected external monitor.",
+        )
+        .into());
     }
 
     let work = if let Some(area) = panel::test_workarea(test)? {
@@ -222,16 +299,21 @@ pub(crate) unsafe fn show(
         window_work_area(owner)?
     };
     let dpi = GetDpiForWindow(owner).max(96);
-    let scale = |value: i32| (i64::from(value) * i64::from(dpi) / 96) as i32;
+    let scale = |value: i32| scale_px(value, dpi);
     let (width, height) = fit_window_size(
-        (scale(576), scale(500)),
-        (scale(432), scale(460)),
+        (scale(PREF_CLIENT_W), scale(PREF_CLIENT_H)),
+        (scale(MIN_CLIENT_W), scale(MIN_CLIENT_H)),
         work,
         STYLE,
         EX_STYLE,
         dpi,
     )
-    .ok_or("当前显示区域过小，无法打开高级显示属性")?;
+    .ok_or_else(|| {
+        t(
+            "当前显示区域过小，无法打开高级显示属性",
+            "Display work area is too small to open Advanced Display Properties.",
+        )
+    })?;
 
     register("SOGRustVcpEditor", Some(proc), HBRUSH::default())?;
     let state = Rc::new(Editor {
@@ -240,8 +322,13 @@ pub(crate) unsafe fn show(
         palette,
         background: CreateSolidBrush(palette.bg),
         surface: CreateSolidBrush(palette.surface),
-        title: Cell::new(font(scale(22), 600)),
-        font: Cell::new(font(scale(15), 400)),
+        control_brush: CreateSolidBrush(editor_ui::edit_bg(palette)),
+        footer_brush: CreateSolidBrush(editor_ui::footer_bg(palette)),
+        title: Cell::new(font(scale(20), 600)),
+        section_font: Cell::new(font(scale(14), 600)),
+        font: Cell::new(font(scale(14), 400)),
+        hint_font: Cell::new(font(scale(12), 400)),
+        mono_font: Cell::new(mono_font(scale(12))),
         dpi: Cell::new(dpi),
         displays: rows,
         current: Cell::new(0),
@@ -254,7 +341,7 @@ pub(crate) unsafe fn show(
     let hwnd = CreateWindowExW(
         EX_STYLE,
         w!("SOGRustVcpEditor"),
-        w!("高级显示属性"),
+        PCWSTR(wide(t("高级显示属性", "Advanced Display Properties")).as_ptr()),
         STYLE,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,
@@ -269,26 +356,22 @@ pub(crate) unsafe fn show(
     let actual_dpi = GetDpiForWindow(hwnd).max(96);
     if actual_dpi != dpi {
         state.dpi.set(actual_dpi);
-        let old_title = state
-            .title
-            .replace(font((22i64 * i64::from(actual_dpi) / 96) as i32, 600));
-        let old_font = state
-            .font
-            .replace(font((15i64 * i64::from(actual_dpi) / 96) as i32, 400));
-        let _ = DeleteObject(old_title);
-        let _ = DeleteObject(old_font);
+        let old_title = state.title.replace(font(scale_px(20, actual_dpi), 600));
+        let old_sec = state
+            .section_font
+            .replace(font(scale_px(14, actual_dpi), 600));
+        let old_font = state.font.replace(font(scale_px(14, actual_dpi), 400));
+        let old_hint = state.hint_font.replace(font(scale_px(12, actual_dpi), 400));
+        let old_mono = state.mono_font.replace(mono_font(scale_px(12, actual_dpi)));
+        for h in [old_title, old_sec, old_font, old_hint, old_mono] {
+            let _ = DeleteObject(h);
+        }
     }
     if let Err(error) = children(hwnd, &state) {
         close(hwnd, &state);
         return Err(error);
     }
-    let dark = BOOL::from(palette.dark);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        std::ptr::from_ref(&dark).cast(),
-        size_of::<BOOL>() as u32,
-    );
+    editor_ui::apply_chrome(hwnd, palette);
     if !test && !state.closing.get() {
         if IsWindowEnabled(owner).as_bool() {
             let _ = EnableWindow(owner, false);
@@ -308,66 +391,179 @@ pub(crate) unsafe fn show(
         }
     }
     if state.closing.get() {
-        return Err("高级显示属性窗口已关闭".into());
+        return Err(t(
+            "高级显示属性窗口已关闭",
+            "Advanced Display Properties window was closed.",
+        )
+        .into());
     }
     Ok(hwnd)
 }
 
+fn card_geometry(client: RECT, dpi: u32) -> ([RECT; 2], [SectionHeader<'static>; 2], i32) {
+    let s = |v: i32| scale_px(v, dpi);
+    let pad = s(18);
+    let extra = (client.bottom - s(MIN_CLIENT_H)).clamp(0, s(70));
+    let header_h = s(58) + extra / 10;
+    let footer_h = s(54) + extra / 35;
+    let footer_y = (client.bottom - footer_h).max(header_h + s(320));
+    let card_gap = s(10) + extra / 35;
+    let bottom_gap = s(10) + extra / 35;
+    let card_w = (client.right - pad * 2).max(1);
+    let row_h = s(30);
+    let row_gap = s(6) + extra / 24;
+    let c1_h = s(36) + row_h + s(4) + s(18) + s(8) + row_h * 4 + row_gap * 3 + s(12);
+    let card1 = rect(pad, header_h, card_w, c1_h);
+    let c2_top = card1.bottom + card_gap;
+    let c2_h = (footer_y - bottom_gap - c2_top).max(s(72));
+    let card2 = rect(pad, c2_top, card_w, c2_h);
+    let headers = [
+        SectionHeader {
+            area: rect(
+                card1.left + s(14),
+                card1.top + s(10),
+                (card_w - s(28)).max(1),
+                s(20),
+            ),
+            title: t("显示器与硬件控制", "Display & Controls"),
+            icon: Some(FluentIcon::Display),
+        },
+        SectionHeader {
+            area: rect(
+                card2.left + s(14),
+                card2.top + s(10),
+                (card_w - s(28)).max(1),
+                s(20),
+            ),
+            title: t("能力与声明代码", "Capabilities"),
+            icon: Some(FluentIcon::Settings),
+        },
+    ];
+    ([card1, card2], headers, footer_y)
+}
+
 unsafe fn layout(hwnd: HWND, state: &Editor) {
     let dpi = state.dpi.get().max(96);
-    let s = |value: i32| (i64::from(value) * i64::from(dpi) / 96) as i32;
+    let s = |value: i32| scale_px(value, dpi);
     let mut client = RECT::default();
-    if GetClientRect(hwnd, &mut client).is_err() {
+    if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
         return;
     }
-    let x = s(24);
-    let width = (client.right - 2 * x).max(s(240));
-    let bottom = client.bottom - s(54);
-    let mv = |id: i32, r: RECT| {
+    let pad = s(18);
+    let extra = (client.bottom - s(MIN_CLIENT_H)).clamp(0, s(70));
+    let ([card1, card2], _, footer_y) = card_geometry(client, dpi);
+
+    let in_pad = s(14);
+    let r_left = card1.left + in_pad;
+    let r_right = card1.right - in_pad;
+    let in_w = (r_right - r_left).max(1);
+    let row_h = s(30);
+    let row_gap = s(6) + extra / 24;
+    let step = row_h + row_gap;
+
+    let disp_y = card1.top + s(36);
+    let ident_y = disp_y + row_h + s(4);
+    let y0 = ident_y + s(18) + s(8);
+
+    let btn_w = s(76);
+    let edit_w = s(72);
+    let gap = s(8);
+    let btn_x = r_right - btn_w;
+    let edit_x = btn_x - gap - edit_w;
+    let input_w = (in_w * 35 / 100).clamp(s(154), s(192));
+    let input_x = btn_x - gap - input_w;
+    let custom_combo_w = s(96);
+    let custom_combo_x = edit_x - gap - custom_combo_w;
+
+    let details_top = card2.top + s(36);
+    let details_h = (card2.bottom - s(12) - details_top).max(s(36));
+
+    // Footer strip
+    let f_btn_h = s(32);
+    let f_btn_y = footer_y + ((client.bottom - footer_y - f_btn_h) / 2).max(s(8));
+    let util_w = s(88);
+    let close_w = s(82);
+    let refresh_x = pad;
+    let recover_x = refresh_x + util_w + s(8);
+    let close_x = client.right - pad - close_w;
+    let status_x = recover_x + util_w + s(10);
+    let status_w = (close_x - s(10) - status_x).max(1);
+
+    let title_y = s(10) + extra / 35;
+    let sub_y = title_y + s(26);
+
+    let mv = |id: i32, area: RECT| {
         let h = control(hwnd, id);
         if !h.0.is_null() {
-            let _ = MoveWindow(h, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+            let _ = MoveWindow(
+                h,
+                area.left,
+                area.top,
+                (area.right - area.left).max(1),
+                (area.bottom - area.top).max(1),
+                false,
+            );
         }
     };
-    mv(HEADING, rect(x, s(20), width, s(34)));
-    mv(DISPLAY, rect(x, s(63), width, s(216)));
-    mv(IDENTITY, rect(x, s(99), width, s(24)));
+
+    mv(
+        HEADING,
+        rect(pad, title_y, (client.right - pad * 2).max(1), s(26)),
+    );
+    mv(
+        SUBTITLE,
+        rect(pad, sub_y, (client.right - pad * 2).max(1), s(18)),
+    );
+    mv(DISPLAY, rect(r_left, disp_y, in_w, s(216)));
+    mv(IDENTITY, rect(r_left, ident_y, in_w, s(18)));
+
     for (index, row) in ROWS.iter().enumerate() {
-        let y = s(138 + 43 * index as i32);
+        let y = y0 + step * index as i32;
         mv(
             row.label,
-            rect(x, y + s(8), (width - s(176)).max(s(60)), s(24)),
+            rect(r_left, y, (edit_x - gap - r_left).max(s(80)), row_h),
         );
-        mv(row.edit, rect(x + width - s(168), y, s(72), s(34)));
-        mv(row.apply, rect(x + width - s(84), y, s(84), s(34)));
+        mv(row.edit, rect(edit_x, y, edit_w, row_h));
+        mv(row.apply, rect(btn_x, y, btn_w, row_h));
     }
+
+    let y_input = y0 + step * 2;
     mv(
         INPUT_LABEL,
-        rect(x, s(232), (width - s(206)).max(s(60)), s(24)),
+        rect(r_left, y_input, (input_x - gap - r_left).max(s(80)), row_h),
     );
-    mv(
-        INPUT_PICKER,
-        rect(x + width - s(197), s(224), s(101), s(164)),
-    );
-    mv(INPUT_SWITCH, rect(x + width - s(84), s(224), s(84), s(34)));
+    mv(INPUT_PICKER, rect(input_x, y_input, input_w, s(180)));
+    mv(INPUT_SWITCH, rect(btn_x, y_input, btn_w, row_h));
+
+    let y_custom = y0 + step * 3;
     mv(
         CUSTOM_LABEL,
-        rect(x, s(275), (width - s(276)).max(s(60)), s(24)),
+        rect(
+            r_left,
+            y_custom,
+            (custom_combo_x - gap - r_left).max(s(80)),
+            row_h,
+        ),
     );
     mv(
         CUSTOM_PICKER,
-        rect(x + width - s(270), s(267), s(90), s(164)),
+        rect(custom_combo_x, y_custom, custom_combo_w, s(180)),
     );
-    mv(CUSTOM_VALUE, rect(x + width - s(168), s(267), s(72), s(34)));
-    mv(CUSTOM_APPLY, rect(x + width - s(84), s(267), s(84), s(34)));
-    mv(DETAILS, rect(x, s(314), width, s(58)));
-    mv(STATUS, rect(x, s(381), width, (bottom - s(386)).max(s(24))));
-    mv(REFRESH, rect(x, bottom, s(96), s(34)));
-    mv(RECOVER, rect(x + s(110), bottom, s(96), s(34)));
-    mv(
-        IDCANCEL.0,
-        rect(client.right - x - s(96), bottom, s(96), s(34)),
-    );
+    mv(CUSTOM_VALUE, rect(edit_x, y_custom, edit_w, row_h));
+    mv(CUSTOM_APPLY, rect(btn_x, y_custom, btn_w, row_h));
+
+    mv(DETAILS, rect(r_left, details_top, in_w, details_h));
+
+    mv(REFRESH, rect(refresh_x, f_btn_y, util_w, f_btn_h));
+    mv(RECOVER, rect(recover_x, f_btn_y, util_w, f_btn_h));
+    mv(STATUS, rect(status_x, f_btn_y, status_w, f_btn_h));
+    mv(IDCANCEL.0, rect(close_x, f_btn_y, close_w, f_btn_h));
+
+    for combo_id in [DISPLAY, INPUT_PICKER, CUSTOM_PICKER] {
+        let combo = control(hwnd, combo_id);
+        editor_ui::style_combo(combo, state.palette);
+        editor_ui::set_combo_height(combo, row_h);
+    }
     for edit_id in ROWS
         .iter()
         .map(|row| row.edit)
@@ -378,20 +574,26 @@ unsafe fn layout(hwnd: HWND, state: &Editor) {
             state.palette,
             dpi,
             state.font.get(),
-            false,
+            true,
         );
     }
+    let _ = RedrawWindow(
+        hwnd,
+        None,
+        None,
+        RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
 }
 
 unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
-    let empty = rect(0, 0, 10, 10);
+    let locale = i18n::current();
     let heading = add(
         hwnd,
+        state,
         HEADING,
-        "高级显示属性",
+        tr(locale, "高级显示属性", "Advanced Display Properties"),
         w!("STATIC"),
         STATIC_LITERAL,
-        empty,
     )?;
     SendMessageW(
         heading,
@@ -399,14 +601,26 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
         WPARAM(state.title.get().0 as usize),
         LPARAM(0),
     );
-    let picker = add(
+    let subtitle = add(
         hwnd,
-        DISPLAY,
-        "",
-        w!("COMBOBOX"),
-        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        empty,
+        state,
+        SUBTITLE,
+        tr(
+            locale,
+            "通过 DDC/CI 读取并调节外接显示器的对比度、音量、输入源与厂商 VCP 代码。",
+            "Read and adjust external monitor contrast, volume, input source, and custom VCP codes.",
+        ),
+        w!("STATIC"),
+        STATIC_ELLIPSIS,
     )?;
+    SendMessageW(
+        subtitle,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+
+    let picker = add(hwnd, state, DISPLAY, "", w!("COMBOBOX"), COMBO_STYLE)?;
     for (_, label) in &state.displays {
         if SendMessageW(
             picker,
@@ -416,111 +630,156 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
         )
         .0 < 0
         {
-            return Err("无法填充外接显示器列表".into());
+            return Err(t(
+                "无法填充外接显示器列表",
+                "Failed to populate external monitor list.",
+            )
+            .into());
         }
     }
     SendMessageW(picker, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-    add(
+
+    let identity = add(
         hwnd,
+        state,
         IDENTITY,
         &state.displays[0].0,
-        w!("EDIT"),
-        WS_TABSTOP | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
-        empty,
+        w!("STATIC"),
+        STATIC_ELLIPSIS,
     )?;
+    SendMessageW(
+        identity,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+
     for row in &ROWS {
         add(
             hwnd,
+            state,
             row.label,
-            VcpProperty::from_code(row.code).label(),
+            property_label(VcpProperty::from_code(row.code), locale),
             w!("STATIC"),
-            STATIC_LITERAL,
-            empty,
+            STATIC_STATUS,
         )?;
         let edit = add(
             hwnd,
+            state,
             row.edit,
             "",
             w!("EDIT"),
-            WS_TABSTOP | WINDOW_STYLE(ES_NUMBER as u32),
-            empty,
+            WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER) as u32),
         )?;
         SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(10), LPARAM(0));
-        add(hwnd, row.apply, "应用", w!("BUTTON"), WS_TABSTOP, empty)?;
+        add(
+            hwnd,
+            state,
+            row.apply,
+            tr(locale, "应用", "Apply"),
+            w!("BUTTON"),
+            WS_TABSTOP,
+        )?;
     }
+
     add(
         hwnd,
+        state,
         INPUT_LABEL,
-        "输入源",
+        tr(locale, "输入源", "Input source"),
         w!("STATIC"),
-        STATIC_LITERAL,
-        empty,
+        STATIC_STATUS,
     )?;
+    add(hwnd, state, INPUT_PICKER, "", w!("COMBOBOX"), COMBO_STYLE)?;
     add(
         hwnd,
-        INPUT_PICKER,
-        "",
-        w!("COMBOBOX"),
-        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        empty,
+        state,
+        INPUT_SWITCH,
+        tr(locale, "切换", "Switch"),
+        w!("BUTTON"),
+        WS_TABSTOP,
     )?;
-    add(hwnd, INPUT_SWITCH, "切换", w!("BUTTON"), WS_TABSTOP, empty)?;
+
     add(
         hwnd,
+        state,
         CUSTOM_LABEL,
-        "自定义 VCP",
+        tr(locale, "自定义 VCP", "Custom VCP"),
         w!("STATIC"),
-        STATIC_LITERAL,
-        empty,
+        STATIC_STATUS,
     )?;
-    add(
+    add(hwnd, state, CUSTOM_PICKER, "", w!("COMBOBOX"), COMBO_STYLE)?;
+    let custom_edit = add(
         hwnd,
-        CUSTOM_PICKER,
-        "",
-        w!("COMBOBOX"),
-        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        empty,
-    )?;
-    let edit = add(
-        hwnd,
+        state,
         CUSTOM_VALUE,
         "",
         w!("EDIT"),
-        WS_TABSTOP | WINDOW_STYLE(ES_NUMBER as u32),
-        empty,
+        WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER) as u32),
     )?;
-    SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(5), LPARAM(0));
-    add(hwnd, CUSTOM_APPLY, "应用", w!("BUTTON"), WS_TABSTOP, empty)?;
+    SendMessageW(custom_edit, EM_SETLIMITTEXT, WPARAM(5), LPARAM(0));
     add(
         hwnd,
+        state,
+        CUSTOM_APPLY,
+        tr(locale, "应用", "Apply"),
+        w!("BUTTON"),
+        WS_TABSTOP,
+    )?;
+
+    let details_box = add(
+        hwnd,
+        state,
         DETAILS,
         "",
         w!("EDIT"),
         WS_TABSTOP
             | WS_VSCROLL
             | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-        empty,
     )?;
-    add(hwnd, STATUS, "", w!("STATIC"), STATIC_LITERAL, empty)?;
+    SendMessageW(
+        details_box,
+        WM_SETFONT,
+        WPARAM(state.mono_font.get().0 as usize),
+        LPARAM(0),
+    );
+    let details_theme = if state.palette.dark {
+        w!("DarkMode_Explorer")
+    } else {
+        w!("Explorer")
+    };
+    let _ = SetWindowTheme(details_box, details_theme, PCWSTR::null());
+
+    let status = add(hwnd, state, STATUS, "", w!("STATIC"), STATIC_STATUS)?;
+    SendMessageW(
+        status,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
     for (id, label) in [
-        (REFRESH, "刷新读数"),
-        (RECOVER, "恢复原值"),
-        (IDCANCEL.0, "关闭"),
+        (REFRESH, tr(locale, "刷新读数", "Refresh")),
+        (RECOVER, tr(locale, "恢复原值", "Restore")),
+        (IDCANCEL.0, tr(locale, "关闭", "Close")),
     ] {
-        add(hwnd, id, label, w!("BUTTON"), WS_TABSTOP, empty)?;
+        add(hwnd, state, id, label, w!("BUTTON"), WS_TABSTOP)?;
     }
+
     layout(hwnd, state);
     render(hwnd, state, true);
     Ok(())
 }
 
-fn row_reading(update: Option<&Update>, row: Row) -> (String, Option<u32>) {
-    let name = VcpProperty::from_code(row.code).label();
+fn row_reading(update: Option<&Update>, row: Row, locale: Locale) -> (String, Option<u32>) {
+    let name = property_label(VcpProperty::from_code(row.code), locale);
     let Some(report) = update.and_then(|update| update.report.as_ref().ok()) else {
         return (name.into(), None);
     };
     if !report.advertised.iter().any(|entry| entry.code == row.code) {
-        return (format!("{name} · 未声明"), None);
+        return (
+            format!("{name} · {}", tr(locale, "未声明", "Not advertised")),
+            None,
+        );
     }
     match report.readbacks.iter().find(|entry| entry.code == row.code) {
         Some(result) => match &result.value {
@@ -529,11 +788,23 @@ fn row_reading(update: Option<&Update>, row: Row) -> (String, Option<u32>) {
                     format!("{name} · {} / {maximum}", reading.current),
                     Some(reading.current),
                 ),
-                _ => (format!("{name} · {}（范围未知）", reading.current), None),
+                _ => (
+                    match locale {
+                        Locale::Zh => format!("{name} · {}（范围未知）", reading.current),
+                        Locale::En => format!("{name} · {} (unknown range)", reading.current),
+                    },
+                    None,
+                ),
             },
-            Err(_) => (format!("{name} · 读取失败"), None),
+            Err(_) => (
+                format!("{name} · {}", tr(locale, "读取失败", "Read failed")),
+                None,
+            ),
         },
-        None => (format!("{name} · 未读取"), None),
+        None => (
+            format!("{name} · {}", tr(locale, "未读取", "Not read")),
+            None,
+        ),
     }
 }
 
@@ -569,7 +840,7 @@ fn custom_reading(update: Option<&Update>, code: u8) -> Option<&VcpReading> {
         .ok()
 }
 
-fn details(update: Option<&Update>) -> String {
+fn details(update: Option<&Update>, locale: Locale) -> String {
     let Some(update) = update else {
         return String::new();
     };
@@ -582,35 +853,54 @@ fn details(update: Option<&Update>) -> String {
         .iter()
         .find(|entry| is_custom_vcp_code(entry.code))
     {
-        let label = format!("自定义 VCP 0x{:02X}", entry.code);
+        let label = match locale {
+            Locale::Zh => format!("自定义 VCP 0x{:02X}", entry.code),
+            Locale::En => format!("Custom VCP 0x{:02X}", entry.code),
+        };
         lines.push(match &entry.value {
             Ok(reading) => match reading.maximum {
-                Some(maximum) => format!("{label} · 当前 {} · 范围 0–{maximum}", reading.current),
-                None => format!("{label} · 无有效连续量程"),
+                Some(maximum) => match locale {
+                    Locale::Zh => {
+                        format!("{label} · 当前 {} · 范围 0–{maximum}", reading.current)
+                    }
+                    Locale::En => {
+                        format!("{label} · current {} · range 0–{maximum}", reading.current)
+                    }
+                },
+                None => format!(
+                    "{label} · {}",
+                    tr(locale, "无有效连续量程", "No valid continuous range")
+                ),
             },
             Err(error) => format!("{label} · {error}"),
         });
     }
     for readback in &report.readbacks {
         let property = VcpProperty::from_code(readback.code);
+        let name = property_label(property, locale);
         match &readback.value {
             _ if is_custom_vcp_code(readback.code) => {}
-            Err(error) => lines.push(format!("{} · {error}", property.label())),
+            Err(error) => lines.push(format!("{name} · {error}")),
             Ok(reading) if readback.code == 0xD6 => {
                 let values = report
                     .advertised
                     .iter()
                     .find(|entry| entry.code == readback.code)
                     .and_then(|entry| entry.values.as_deref());
-                let current = format!("{} · 0x{:02X}（只读）", property.label(), reading.current);
+                let current = match locale {
+                    Locale::Zh => format!("{name} · 0x{:02X}（只读）", reading.current),
+                    Locale::En => format!("{name} · 0x{:02X} (read-only)", reading.current),
+                };
+                let sep = tr(locale, "、", ", ");
                 lines.push(match values {
                     Some(values) if !values.is_empty() => format!(
-                        "{current} · 档位 {}",
+                        "{current} · {} {}",
+                        tr(locale, "档位", "modes"),
                         values
                             .iter()
                             .map(|value| format!("{value:02X}"))
                             .collect::<Vec<_>>()
-                            .join("、")
+                            .join(sep)
                     ),
                     _ => current,
                 });
@@ -625,19 +915,26 @@ fn details(update: Option<&Update>) -> String {
         .map(|entry| format!("{:02X}", entry.code))
         .collect::<Vec<_>>();
     if !other.is_empty() {
-        lines.push(format!("其他已声明代码 · {}", other.join("、")));
+        let sep = tr(locale, "、", ", ");
+        lines.push(format!(
+            "{} · {}",
+            tr(locale, "其他已声明代码", "Other advertised codes"),
+            other.join(sep)
+        ));
     }
     lines.join("\r\n")
 }
 
 unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
+    let _batch = WindowRedrawBatch::new(hwnd);
+    let locale = i18n::current();
     // Extract all values and release the state borrow before sending Win32 messages.
     let selected = state.custom_code.get();
-    let (rows, input, custom, details, pending, message) = {
+    let (rows, input, custom, details_text, pending, message) = {
         let update = state.update.borrow();
         let update = update.as_ref();
         let rows = ROWS.map(|row| {
-            let (label, value) = row_reading(update, row);
+            let (label, value) = row_reading(update, row, locale);
             let writable = update.is_some_and(|update| {
                 update.writable.contains(&row.code) && !update.pending.contains(&row.code)
             });
@@ -668,10 +965,14 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
         let message = update.map_or_else(String::new, |update| {
             let error = update.report.as_ref().err().map(String::as_str);
             match (update.message.as_str(), error) {
-                ("", Some(error)) => format!("读取失败。{error}"),
-                (message, Some(error)) if !message.contains(error) => {
-                    format!("{message} 读数不可用。{error}")
-                }
+                ("", Some(error)) => match locale {
+                    Locale::Zh => format!("读取失败。{error}"),
+                    Locale::En => format!("Read failed. {error}"),
+                },
+                (message, Some(error)) if !message.contains(error) => match locale {
+                    Locale::Zh => format!("{message} 读数不可用。{error}"),
+                    Locale::En => format!("{message} Reading unavailable. {error}"),
+                },
                 (message, _) => message.to_string(),
             }
         });
@@ -679,7 +980,7 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
             rows,
             (input_current, input_values.to_vec(), input_enabled),
             (custom_codes, custom_value, custom_enabled),
-            details(update),
+            details(update, locale),
             pending,
             message,
         )
@@ -705,19 +1006,26 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
     }
     let (input_current, input_values, input_enabled) = input;
     let input_label = input_current.map_or_else(
-        || "输入源 · 暂无读数".into(),
-        |value| format!("输入源 · 当前 0x{value:02X}"),
+        || tr(locale, "输入源 · 暂无读数", "Input · No reading").into(),
+        |value| {
+            let friendly = mccs_input_label(value, locale);
+            match locale {
+                Locale::Zh => format!("输入源 · 当前 {friendly}"),
+                Locale::En => format!("Input · {friendly}"),
+            }
+        },
     );
     set_text(control(hwnd, INPUT_LABEL), &input_label);
     let picker = control(hwnd, INPUT_PICKER);
     if reset_fields {
         SendMessageW(picker, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
         for value in &input_values {
+            let friendly = mccs_input_label(u32::from(*value), locale);
             SendMessageW(
                 picker,
                 CB_ADDSTRING,
                 WPARAM(0),
-                LPARAM(wide(&format!("0x{value:02X}")).as_ptr() as isize),
+                LPARAM(wide(&friendly).as_ptr() as isize),
             );
         }
         if let Some(index) = input_values
@@ -734,9 +1042,9 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
         let selected = state.custom_code.get();
         SendMessageW(picker, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
         let placeholder = if codes.is_empty() {
-            "无可用代码"
+            tr(locale, "无可用代码", "No codes")
         } else {
-            "选择代码"
+            tr(locale, "选择代码", "Select code")
         };
         SendMessageW(
             picker,
@@ -772,11 +1080,14 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
     let _ = EnableWindow(picker, !codes.is_empty() && !busy);
     let _ = EnableWindow(control(hwnd, CUSTOM_VALUE), enabled && !busy);
     let _ = EnableWindow(control(hwnd, CUSTOM_APPLY), enabled && !busy);
-    set_text(control(hwnd, DETAILS), &details);
+    set_text(control(hwnd, DETAILS), &details_text);
     let message = if busy {
-        "正在等待显示器响应…".into()
+        tr(locale, "正在等待显示器响应…", "Waiting for monitor…").into()
     } else if pending {
-        format!("有待恢复的原值。{message}")
+        match locale {
+            Locale::Zh => format!("有待恢复的原值。{message}"),
+            Locale::En => format!("Pending restore available. {message}"),
+        }
     } else {
         message
     };
@@ -784,6 +1095,7 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_fields: bool) {
 }
 
 unsafe fn confirm_input(hwnd: HWND, state: &Editor) {
+    let locale = i18n::current();
     let index = SendMessageW(
         control(hwnd, INPUT_PICKER),
         CB_GETCURSEL,
@@ -800,17 +1112,33 @@ unsafe fn confirm_input(hwnd: HWND, state: &Editor) {
         return;
     };
     if current == u32::from(target) {
-        set_text(control(hwnd, STATUS), "所选输入源已在使用。");
+        set_text(
+            control(hwnd, STATUS),
+            tr(
+                locale,
+                "所选输入源已在使用。",
+                "Selected input is already active.",
+            ),
+        );
         return;
     }
     let display = &state.displays[state.current.get()].1;
-    let message = wide(&format!(
-        "{display}\n当前输入源 0x{current:02X}，切换到 0x{target:02X}？\n\n切换后显示器可能暂时离线。可用显示器按键切回，再恢复原值。"
-    ));
+    let cur_label = mccs_input_label(current, locale);
+    let dst_label = mccs_input_label(u32::from(target), locale);
+    let prompt = match locale {
+        Locale::Zh => format!(
+            "{display}\n当前输入源 {cur_label}，切换到 {dst_label}？\n\n切换后显示器可能暂时离线。可用显示器按键切回，再恢复原值。"
+        ),
+        Locale::En => format!(
+            "{display}\nSwitch input from {cur_label} to {dst_label}?\n\nThe display may temporarily disconnect. Use monitor buttons to switch back if needed."
+        ),
+    };
+    let message = wide(&prompt);
+    let caption = wide(tr(locale, "确认切换输入源", "Confirm Input Switch"));
     if MessageBoxW(
         hwnd,
         PCWSTR(message.as_ptr()),
-        w!("确认切换输入源"),
+        PCWSTR(caption.as_ptr()),
         MB_YESNO | MB_DEFBUTTON2,
     ) == IDYES
     {
@@ -847,6 +1175,7 @@ unsafe fn select_custom(hwnd: HWND, state: &Editor) {
 }
 
 unsafe fn confirm_custom(hwnd: HWND, state: &Editor) {
+    let locale = i18n::current();
     let Some(code) = state.custom_code.get() else {
         return;
     };
@@ -859,28 +1188,46 @@ unsafe fn confirm_custom(hwnd: HWND, state: &Editor) {
         return;
     };
     let Ok(value) = text(control(hwnd, CUSTOM_VALUE)).trim().parse::<u32>() else {
-        set_text(control(hwnd, STATUS), "请输入非负整数。");
+        set_text(
+            control(hwnd, STATUS),
+            tr(locale, "请输入非负整数。", "Enter a non-negative integer."),
+        );
         return;
     };
     if value > maximum {
-        set_text(
-            control(hwnd, STATUS),
-            &format!("请输入 0–{maximum} 范围内的值。"),
-        );
+        let msg = match locale {
+            Locale::Zh => format!("请输入 0–{maximum} 范围内的值。"),
+            Locale::En => format!("Enter a value between 0 and {maximum}."),
+        };
+        set_text(control(hwnd, STATUS), &msg);
         return;
     }
     if value == current {
-        set_text(control(hwnd, STATUS), "该属性已经使用这个值。");
+        set_text(
+            control(hwnd, STATUS),
+            tr(
+                locale,
+                "该属性已经使用这个值。",
+                "Property already has this value.",
+            ),
+        );
         return;
     }
     let display = &state.displays[state.current.get()].1;
-    let message = wide(&format!(
-        "{display}\n将 VCP 0x{code:02X} 从 {current} 改为 {value}（范围 0–{maximum}）？\n\n请先核对显示器文档中的代码用途。"
-    ));
+    let prompt = match locale {
+        Locale::Zh => format!(
+            "{display}\n将 VCP 0x{code:02X} 从 {current} 改为 {value}（范围 0–{maximum}）？\n\n请先核对显示器文档中的代码用途。"
+        ),
+        Locale::En => format!(
+            "{display}\nChange VCP 0x{code:02X} from {current} to {value} (range 0–{maximum})?\n\nVerify this vendor code in your monitor documentation first."
+        ),
+    };
+    let message = wide(&prompt);
+    let caption = wide(tr(locale, "确认写入厂商属性", "Confirm Custom VCP Write"));
     if MessageBoxW(
         hwnd,
         PCWSTR(message.as_ptr()),
-        w!("确认写入厂商属性"),
+        PCWSTR(caption.as_ptr()),
         MB_YESNO | MB_DEFBUTTON2,
     ) == IDYES
     {
@@ -1001,18 +1348,36 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = state.dpi.get();
+                let (min_w, min_h) = window_outer_size(
+                    scale_px(MIN_CLIENT_W, dpi),
+                    scale_px(MIN_CLIENT_H, dpi),
+                    STYLE,
+                    EX_STYLE,
+                    dpi,
+                );
+                info.ptMinTrackSize = POINT { x: min_w, y: min_h };
+            }
+            return LRESULT(0);
+        }
+        WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
+            layout(hwnd, &state);
+            return LRESULT(0);
+        }
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 & 0xffff) as u32).max(96);
             state.dpi.set(new_dpi);
-            let new_title = font((22i64 * i64::from(new_dpi) / 96) as i32, 600);
-            let new_font = font((15i64 * i64::from(new_dpi) / 96) as i32, 400);
-            let old_title = state.title.replace(new_title);
-            let old_font = state.font.replace(new_font);
-            let heading = control(hwnd, HEADING);
-            if !heading.0.is_null() {
-                SendMessageW(heading, WM_SETFONT, WPARAM(new_title.0 as usize), LPARAM(0));
-            }
+            let old_title = state.title.replace(font(scale_px(20, new_dpi), 600));
+            let old_sec = state.section_font.replace(font(scale_px(14, new_dpi), 600));
+            let old_font = state.font.replace(font(scale_px(14, new_dpi), 400));
+            let old_hint = state.hint_font.replace(font(scale_px(12, new_dpi), 400));
+            let old_mono = state.mono_font.replace(mono_font(scale_px(12, new_dpi)));
             for id in [
+                HEADING,
+                SUBTITLE,
                 DISPLAY,
                 IDENTITY,
                 INPUT_LABEL,
@@ -1033,25 +1398,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             {
                 let h = control(hwnd, id);
                 if !h.0.is_null() {
-                    SendMessageW(h, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(0));
+                    let handle = match id {
+                        HEADING => state.title.get(),
+                        SUBTITLE | IDENTITY | STATUS => state.hint_font.get(),
+                        DETAILS => state.mono_font.get(),
+                        _ => state.font.get(),
+                    };
+                    SendMessageW(h, WM_SETFONT, WPARAM(handle.0 as usize), LPARAM(0));
                 }
             }
-            let _ = DeleteObject(old_title);
-            let _ = DeleteObject(old_font);
+            for h in [old_title, old_sec, old_font, old_hint, old_mono] {
+                let _ = DeleteObject(h);
+            }
             if lparam.0 != 0 {
-                let suggested = *(lparam.0 as *const RECT);
+                let bounds = &*(lparam.0 as *const RECT);
+                let mut left = bounds.left;
+                let mut top = bounds.top;
+                let mut width = bounds.right - bounds.left;
+                let mut height = bounds.bottom - bounds.top;
+                if let Ok(work) = window_work_area(hwnd) {
+                    let max_w = (work.right - work.left).max(1);
+                    let max_h = (work.bottom - work.top).max(1);
+                    width = width.min(max_w);
+                    height = height.min(max_h);
+                    left = left.clamp(work.left, work.right - width);
+                    top = top.clamp(work.top, work.bottom - height);
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    left,
+                    top,
+                    width,
+                    height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             layout(hwnd, &state);
-            let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -1060,7 +1443,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if state.closing.get() {
                 return LRESULT(0);
             }
-            if (id, notification) == (IDCANCEL.0, BN_CLICKED) {
+            if id == IDCANCEL.0 && (notification == 0 || notification == BN_CLICKED) {
                 close(hwnd, &state);
                 return LRESULT(0);
             }
@@ -1110,7 +1493,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                                     expected_maximum: None,
                                 },
                             ),
-                            Err(_) => set_text(control(hwnd, STATUS), "请输入非负整数。"),
+                            Err(_) => set_text(
+                                control(hwnd, STATUS),
+                                t("请输入非负整数。", "Enter a non-negative integer."),
+                            ),
                         }
                     }
                 }
@@ -1118,17 +1504,97 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_CLOSE => close(hwnd, &state),
         WM_DESTROY => state.closing.set(true),
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_NOTIFY => {
+            if let Some(header) = (lparam.0 as *const NMHDR)
+                .as_ref()
+                .filter(|header| header.code == NM_CUSTOMDRAW)
+            {
+                let draw = &*(lparam.0 as *const NMCUSTOMDRAW);
+                let id = GetDlgCtrlID(header.hwndFrom);
+                let footer_backdrop = editor_ui::footer_bg(state.palette);
+                let style = if id == IDCANCEL.0 || id == REFRESH || id == RECOVER {
+                    Some((ButtonKind::Secondary, false, footer_backdrop))
+                } else if id == INPUT_SWITCH
+                    || id == CUSTOM_APPLY
+                    || ROWS.iter().any(|row| row.apply == id)
+                {
+                    Some((ButtonKind::Secondary, true, state.palette.surface))
+                } else {
+                    None
+                };
+                if let Some((kind, on_card, backdrop)) = style {
+                    return editor_ui::custom_draw_button_with_backdrop(
+                        draw,
+                        state.palette,
+                        state.dpi.get(),
+                        state.font.get(),
+                        kind,
+                        on_card,
+                        backdrop,
+                    );
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_PAINT => {
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let (cards, headers, footer_y) = card_geometry(client, state.dpi.get());
+            editor_ui::paint_surface_ex(
+                hwnd,
+                state.palette,
+                state.dpi.get(),
+                &cards,
+                &headers,
+                state.section_font.get(),
+                Some(footer_y),
+            );
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(wparam.0 as *mut _);
+            SetTextColor(dc, state.palette.ink);
+            SetBkColor(dc, editor_ui::edit_bg(state.palette));
+            return LRESULT(state.control_brush.0 as isize);
+        }
+        WM_CTLCOLORLISTBOX => {
+            let dc = HDC(wparam.0 as *mut _);
+            SetTextColor(dc, state.palette.ink);
+            SetBkColor(dc, state.palette.surface);
+            return LRESULT(state.surface.0 as isize);
+        }
+        WM_CTLCOLORSTATIC => {
             let dc = HDC(wparam.0 as *mut _);
             let child = HWND(lparam.0 as *mut _);
             let id = GetDlgCtrlID(child);
-            let text = if id == IDENTITY {
-                state.palette.secondary
-            } else {
-                state.palette.ink
-            };
-            SetTextColor(dc, text);
-            let (color, brush) = if msg == WM_CTLCOLORSTATIC && id != DETAILS {
+            if id == DETAILS {
+                let enabled = IsWindowEnabled(child).as_bool();
+                SetTextColor(
+                    dc,
+                    if enabled {
+                        state.palette.ink
+                    } else {
+                        state.palette.disabled
+                    },
+                );
+                SetBkColor(dc, state.palette.surface);
+                return LRESULT(state.surface.0 as isize);
+            }
+            let is_disabled_edit = (id == CUSTOM_VALUE || ROWS.iter().any(|r| r.edit == id))
+                && !IsWindowEnabled(child).as_bool();
+            let muted = matches!(id, SUBTITLE | IDENTITY | STATUS);
+            SetTextColor(
+                dc,
+                if is_disabled_edit {
+                    state.palette.disabled
+                } else if muted {
+                    state.palette.secondary
+                } else {
+                    state.palette.ink
+                },
+            );
+            let (color, brush) = if id == STATUS {
+                (editor_ui::footer_bg(state.palette), state.footer_brush)
+            } else if matches!(id, HEADING | SUBTITLE) {
                 (state.palette.bg, state.background)
             } else {
                 (state.palette.surface, state.surface)
@@ -1136,13 +1602,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             SetBkColor(dc, color);
             return LRESULT(brush.0 as isize);
         }
-        WM_ERASEBKGND => {
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            FillRect(HDC(wparam.0 as *mut _), &client, state.background);
-            return LRESULT(1);
-        }
+        WM_ERASEBKGND => return LRESULT(1),
         _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mccs_input_label;
+    use sog::i18n::Locale;
+
+    #[test]
+    fn mccs_input_label_maps_standard_ports_and_falls_back_to_hex() {
+        for locale in [Locale::Zh, Locale::En] {
+            assert_eq!(mccs_input_label(0x01, locale), "VGA 1 (0x01)");
+            assert_eq!(mccs_input_label(0x02, locale), "VGA 2 (0x02)");
+            assert_eq!(mccs_input_label(0x03, locale), "DVI 1 (0x03)");
+            assert_eq!(mccs_input_label(0x04, locale), "DVI 2 (0x04)");
+            assert_eq!(mccs_input_label(0x0F, locale), "DisplayPort 1 (0x0F)");
+            assert_eq!(mccs_input_label(0x10, locale), "DisplayPort 2 (0x10)");
+            assert_eq!(mccs_input_label(0x11, locale), "HDMI 1 (0x11)");
+            assert_eq!(mccs_input_label(0x12, locale), "HDMI 2 (0x12)");
+            assert_eq!(mccs_input_label(0x13, locale), "HDMI 3 (0x13)");
+            assert_eq!(mccs_input_label(0x14, locale), "HDMI 4 (0x14)");
+            assert_eq!(mccs_input_label(0x1B, locale), "USB-C (0x1B)");
+            assert_eq!(mccs_input_label(0x00, locale), "0x00");
+            assert_eq!(mccs_input_label(0x99, locale), "0x99");
+        }
+    }
 }

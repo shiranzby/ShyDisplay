@@ -1,5 +1,12 @@
 //! Native read-only dialog for per-display capability diagnostics and JSON export.
-use crate::{app, editor_ui, panel, theme::Palette, win::*};
+use crate::{
+    antialias::FluentIcon,
+    app,
+    editor_ui::{self, ButtonKind, SectionHeader},
+    panel,
+    theme::Palette,
+    win::*,
+};
 use sog::{
     config::Config,
     diagnostics::{self, DiagnosticsReport},
@@ -22,13 +29,13 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         System::{
             Com::*,
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         },
         UI::{
-            Controls::SetWindowTheme,
+            Controls::{SetWindowTheme, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
             Shell::{
@@ -48,9 +55,19 @@ const REFRESH: i32 = 455;
 const COPY: i32 = 456;
 const EXPORT: i32 = 457;
 const STATIC_LITERAL: WINDOW_STYLE = WINDOW_STYLE(0x0080); // SS_NOPREFIX
+const STATIC_STATUS: WINDOW_STYLE = WINDOW_STYLE(0x4280); // SS_ENDELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX
 const TIMER_PROBE: usize = 1;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
+const WINDOW_STYLE_FLAGS: WINDOW_STYLE = WINDOW_STYLE(
+    WS_POPUP.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_THICKFRAME.0
+        | WS_MAXIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
+const WINDOW_EX_FLAGS: WINDOW_EX_STYLE = WS_EX_CONTROLPARENT;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -70,9 +87,13 @@ struct Editor {
     colors: Palette,
     background: HBRUSH,
     surface: HBRUSH,
+    footer_brush: HBRUSH,
     dpi: Cell<u32>,
     title_font: Cell<HFONT>,
+    section_font: Cell<HFONT>,
     body_font: Cell<HFONT>,
+    hint_font: Cell<HFONT>,
+    mono_font: Cell<HFONT>,
     report: RefCell<Option<DiagnosticsReport>>,
     pending: RefCell<Option<mpsc::Receiver<Result<DiagnosticsReport, String>>>>,
     modal: Cell<bool>,
@@ -84,8 +105,12 @@ impl Drop for Editor {
         unsafe {
             let _ = DeleteObject(self.background);
             let _ = DeleteObject(self.surface);
+            let _ = DeleteObject(self.footer_brush);
             let _ = DeleteObject(self.title_font.get());
+            let _ = DeleteObject(self.section_font.get());
             let _ = DeleteObject(self.body_font.get());
+            let _ = DeleteObject(self.hint_font.get());
+            let _ = DeleteObject(self.mono_font.get());
         }
     }
 }
@@ -107,7 +132,53 @@ unsafe fn child(hwnd: HWND, id: i32) -> HWND {
 }
 
 fn scale_px(value: i32, dpi: u32) -> i32 {
-    (i64::from(value) * i64::from(dpi) / 96) as i32
+    editor_ui::scale(value, dpi)
+}
+
+unsafe fn create_mono_font(px: i32) -> HFONT {
+    let f = CreateFontW(
+        -px.max(11),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        (FIXED_PITCH.0 | FF_MODERN.0) as u32,
+        w!("Consolas"),
+    );
+    if f.0.is_null() {
+        font(px, 400)
+    } else {
+        f
+    }
+}
+
+fn surface_geometry(client: RECT, dpi: u32) -> (RECT, RECT, i32) {
+    let s = |v: i32| scale_px(v, dpi);
+    let pad = s(20);
+    let footer_h = s(58);
+    let footer_y = (client.bottom - footer_h).max(s(140));
+    let card_top = s(72);
+    let card_bottom = (footer_y - s(14)).max(card_top + s(80));
+    let card = rect(
+        pad,
+        card_top,
+        (client.right - pad * 2).max(s(200)),
+        (card_bottom - card_top).max(s(80)),
+    );
+    let header = rect(
+        card.left + s(16),
+        card.top + s(12),
+        (card.right - card.left - s(32)).max(1),
+        s(22),
+    );
+    (card, header, footer_y)
 }
 
 unsafe fn put(
@@ -140,9 +211,12 @@ unsafe fn put(
         WPARAM(font_handle.0 as usize),
         LPARAM(0),
     );
-    if dark {
-        let _ = SetWindowTheme(control, w!("DarkMode_Explorer"), PCWSTR::null());
-    }
+    let theme = if dark {
+        w!("DarkMode_Explorer")
+    } else {
+        w!("Explorer")
+    };
+    let _ = SetWindowTheme(control, theme, PCWSTR::null());
     Ok(control)
 }
 
@@ -160,14 +234,12 @@ pub(crate) unsafe fn show(
     };
     let dpi = GetDpiForWindow(owner).max(96);
     let s = |v: i32| scale_px(v, dpi);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
     let (width, height) = fit_window_size(
-        (s(680), s(560)),
-        (s(480), s(400)),
+        (s(720), s(560)),
+        (s(520), s(400)),
         work,
-        style,
-        ex_style,
+        WINDOW_STYLE_FLAGS,
+        WINDOW_EX_FLAGS,
         dpi,
     )
     .ok_or_else(|| {
@@ -189,9 +261,13 @@ pub(crate) unsafe fn show(
         colors,
         background: CreateSolidBrush(colors.bg),
         surface: CreateSolidBrush(colors.surface),
+        footer_brush: CreateSolidBrush(editor_ui::footer_bg(colors)),
         dpi: Cell::new(dpi),
-        title_font: Cell::new(font(s(19), 600)),
+        title_font: Cell::new(font(s(20), 600)),
+        section_font: Cell::new(font(s(14), 600)),
         body_font: Cell::new(font(s(14), 400)),
+        hint_font: Cell::new(font(s(12), 400)),
+        mono_font: Cell::new(create_mono_font(s(13))),
         report: RefCell::new(None),
         pending: RefCell::new(None),
         modal: Cell::new(false),
@@ -199,10 +275,10 @@ pub(crate) unsafe fn show(
     });
     let caption = tr(locale, "逐屏能力诊断", "Display Capability Diagnostics");
     let hwnd = CreateWindowExW(
-        ex_style,
+        WINDOW_EX_FLAGS,
         w!("SOGRustDisplayDiagnostics"),
         PCWSTR(wide(caption).as_ptr()),
-        style,
+        WINDOW_STYLE_FLAGS,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,
         width,
@@ -218,20 +294,24 @@ pub(crate) unsafe fn show(
         editor.dpi.set(actual_dpi);
         let old_t = editor
             .title_font
-            .replace(font(scale_px(19, actual_dpi), 600));
+            .replace(font(scale_px(20, actual_dpi), 600));
+        let old_s = editor
+            .section_font
+            .replace(font(scale_px(14, actual_dpi), 600));
         let old_b = editor
             .body_font
             .replace(font(scale_px(14, actual_dpi), 400));
-        let _ = DeleteObject(old_t);
-        let _ = DeleteObject(old_b);
+        let old_h = editor
+            .hint_font
+            .replace(font(scale_px(12, actual_dpi), 400));
+        let old_m = editor
+            .mono_font
+            .replace(create_mono_font(scale_px(13, actual_dpi)));
+        for handle in [old_t, old_s, old_b, old_h, old_m] {
+            let _ = DeleteObject(handle);
+        }
     }
-    let dark = BOOL::from(colors.dark);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        std::ptr::from_ref(&dark).cast(),
-        size_of::<BOOL>() as u32,
-    );
+    editor_ui::apply_chrome(hwnd, colors);
     if let Err(error) = create_controls(hwnd, &editor) {
         let _ = DestroyWindow(hwnd);
         return Err(error);
@@ -264,6 +344,8 @@ unsafe fn create_controls(hwnd: HWND, editor: &Editor) -> Result<(), String> {
     let locale = editor.locale;
     let body = editor.body_font.get();
     let title = editor.title_font.get();
+    let hint = editor.hint_font.get();
+    let mono = editor.mono_font.get();
     let dark = editor.colors.dark;
     put(
         hwnd,
@@ -288,7 +370,7 @@ unsafe fn create_controls(hwnd: HWND, editor: &Editor) -> Result<(), String> {
             "仅执行只读探测，不修改任何显示器硬件状态。",
             "Read-only probe; never writes to monitor hardware.",
         ),
-        body,
+        hint,
         dark,
     )?;
     put(
@@ -296,23 +378,14 @@ unsafe fn create_controls(hwnd: HWND, editor: &Editor) -> Result<(), String> {
         DETAILS,
         w!("EDIT"),
         WS_TABSTOP
-            | WS_BORDER
             | WS_VSCROLL
             | WS_HSCROLL
             | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL) as u32),
         "",
-        body,
+        mono,
         dark,
     )?;
-    put(
-        hwnd,
-        STATUS,
-        w!("STATIC"),
-        STATIC_LITERAL | WINDOW_STYLE(0x4000), // SS_ENDELLIPSIS
-        "",
-        body,
-        dark,
-    )?;
+    put(hwnd, STATUS, w!("STATIC"), STATIC_STATUS, "", hint, dark)?;
     for (id, zh, en) in [
         (REFRESH, "刷新", "Refresh"),
         (COPY, "复制摘要", "Copy"),
@@ -337,28 +410,40 @@ unsafe fn layout(hwnd: HWND, editor: &Editor) {
     if GetClientRect(hwnd, &mut client).is_err() {
         return;
     }
+    let _redraw = WindowRedrawBatch::new(hwnd);
     let dpi = editor.dpi.get();
     let s = |v: i32| scale_px(v, dpi);
-    let left = s(20);
-    let right = client.right - s(20);
-    let width = (right - left).max(1);
-    let footer_y = client.bottom - s(52);
-    let status_y = footer_y - s(30);
-    let details_top = s(76);
-    let details_h = (status_y - details_top - s(8)).max(1);
+    let pad = s(20);
+    let width = (client.right - pad * 2).max(1);
+    let (card, header, footer_y) = surface_geometry(client, dpi);
+    let btn_h = s(32);
+    let btn_y = footer_y + (client.bottom - footer_y - btn_h) / 2;
+    let gap = s(8);
+    let refresh_w = s(78);
+    let copy_w = s(92);
+    let export_w = s(106);
+    let close_w = s(82);
+    let close_x = client.right - pad - close_w;
+    let export_x = close_x - gap - export_w;
+    let copy_x = export_x - gap - copy_w;
+    let refresh_x = copy_x - gap - refresh_w;
+    let status_w = (refresh_x - pad - s(12)).max(s(80));
+    let details_left = card.left + s(16);
+    let details_top = header.bottom + s(10);
+    let details_w = (card.right - card.left - s(32)).max(1);
+    let details_h = (card.bottom - s(14) - details_top).max(s(60));
     for (id, x, y, w, h) in [
-        (TITLE, left, s(16), width, s(28)),
-        (SUBTITLE, left, s(48), width, s(22)),
-        (DETAILS, left, details_top, width, details_h),
-        (STATUS, left, status_y, width, s(24)),
-        (REFRESH, left, footer_y, s(92), s(36)),
-        (COPY, left + s(100), footer_y, s(104), s(36)),
-        (EXPORT, left + s(212), footer_y, s(118), s(36)),
-        (IDCANCEL.0, right - s(92), footer_y, s(92), s(36)),
+        (TITLE, pad, s(12), width, s(28)),
+        (SUBTITLE, pad, s(42), width, s(20)),
+        (DETAILS, details_left, details_top, details_w, details_h),
+        (STATUS, pad, btn_y, status_w, btn_h),
+        (REFRESH, refresh_x, btn_y, refresh_w, btn_h),
+        (COPY, copy_x, btn_y, copy_w, btn_h),
+        (EXPORT, export_x, btn_y, export_w, btn_h),
+        (IDCANCEL.0, close_x, btn_y, close_w, btn_h),
     ] {
         let _ = MoveWindow(child(hwnd, id), x, y, w.max(1), h.max(1), false);
     }
-    let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 unsafe fn render(hwnd: HWND, editor: &Editor, status_message: Option<&str>) {
@@ -651,50 +736,117 @@ unsafe extern "system" fn proc(
     };
     match message {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lparam.0 as *mut MINMAXINFO);
+            let dpi = editor.dpi.get();
+            let (min_w, min_h) = window_outer_size(
+                scale_px(520, dpi),
+                scale_px(400, dpi),
+                WINDOW_STYLE_FLAGS,
+                WINDOW_EX_FLAGS,
+                dpi,
+            );
+            info.ptMinTrackSize.x = min_w;
+            info.ptMinTrackSize.y = min_h;
+        }
+        WM_SIZE => layout(hwnd, &editor),
         WM_PAINT => {
-            let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut paint);
-            FillRect(dc, &paint.rcPaint, editor.background);
-            let _ = EndPaint(hwnd, &paint);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let dpi = editor.dpi.get();
+            let (card, header, footer_y) = surface_geometry(client, dpi);
+            let headers = [SectionHeader {
+                area: header,
+                title: tr(editor.locale, "诊断报告", "Diagnostics Report"),
+                icon: Some(FluentIcon::Display),
+            }];
+            editor_ui::paint_surface_ex(
+                hwnd,
+                editor.colors,
+                dpi,
+                &[card],
+                &headers,
+                editor.section_font.get(),
+                Some(footer_y),
+            );
+        }
+        WM_NOTIFY => {
+            if lparam.0 != 0 {
+                let hdr = &*(lparam.0 as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW {
+                    let draw = &*(lparam.0 as *const NMCUSTOMDRAW);
+                    let id = hdr.idFrom as i32;
+                    let kind = match id {
+                        EXPORT => Some(ButtonKind::Primary),
+                        REFRESH | COPY => Some(ButtonKind::Secondary),
+                        x if x == IDCANCEL.0 => Some(ButtonKind::Secondary),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        return editor_ui::custom_draw_button_with_backdrop(
+                            draw,
+                            editor.colors,
+                            editor.dpi.get(),
+                            editor.body_font.get(),
+                            kind,
+                            false,
+                            editor_ui::footer_bg(editor.colors),
+                        );
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let dc = HDC(wparam.0 as *mut _);
-            let is_details = lparam.0 == child(hwnd, DETAILS).0 as isize;
-            SetTextColor(dc, editor.colors.ink);
-            SetBkColor(
+            let ctrl = HWND(lparam.0 as *mut _);
+            let id = GetDlgCtrlID(ctrl);
+            if id == DETAILS {
+                SetTextColor(dc, editor.colors.ink);
+                SetBkColor(dc, editor.colors.surface);
+                return LRESULT(editor.surface.0 as isize);
+            }
+            if id == STATUS {
+                let bg = editor_ui::footer_bg(editor.colors);
+                SetTextColor(dc, editor.colors.secondary);
+                SetBkColor(dc, bg);
+                return LRESULT(editor.footer_brush.0 as isize);
+            }
+            SetTextColor(
                 dc,
-                if is_details {
-                    editor.colors.surface
+                if id == SUBTITLE {
+                    editor.colors.secondary
                 } else {
-                    editor.colors.bg
+                    editor.colors.ink
                 },
             );
-            return LRESULT(
-                if is_details {
-                    editor.surface
-                } else {
-                    editor.background
-                }
-                .0 as isize,
-            );
+            SetBkColor(dc, editor.colors.bg);
+            return LRESULT(editor.background.0 as isize);
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 as u16 as u32).max(96);
             editor.dpi.set(dpi);
-            let old_t = editor.title_font.replace(font(scale_px(19, dpi), 600));
+            let old_t = editor.title_font.replace(font(scale_px(20, dpi), 600));
+            let old_s = editor.section_font.replace(font(scale_px(14, dpi), 600));
             let old_b = editor.body_font.replace(font(scale_px(14, dpi), 400));
+            let old_h = editor.hint_font.replace(font(scale_px(12, dpi), 400));
+            let old_m = editor
+                .mono_font
+                .replace(create_mono_font(scale_px(13, dpi)));
             for id in [
                 TITLE, SUBTITLE, DETAILS, STATUS, REFRESH, COPY, EXPORT, IDCANCEL.0,
             ] {
-                let f = if id == TITLE {
-                    editor.title_font.get()
-                } else {
-                    editor.body_font.get()
+                let f = match id {
+                    TITLE => editor.title_font.get(),
+                    SUBTITLE | STATUS => editor.hint_font.get(),
+                    DETAILS => editor.mono_font.get(),
+                    _ => editor.body_font.get(),
                 };
                 SendMessageW(child(hwnd, id), WM_SETFONT, WPARAM(f.0 as usize), LPARAM(0));
             }
-            let _ = DeleteObject(old_t);
-            let _ = DeleteObject(old_b);
+            for handle in [old_t, old_s, old_b, old_h, old_m] {
+                let _ = DeleteObject(handle);
+            }
             if lparam.0 != 0 {
                 let bounds = &*(lparam.0 as *const RECT);
                 let mut left = bounds.left;

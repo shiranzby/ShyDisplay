@@ -1,8 +1,15 @@
 //! Settings migration. The window owns the preview and explicit display bindings.
 use crate::{
-    app, display_identify::windows_screen_number, editor_ui, panel, theme::Palette, win::*,
+    antialias::FluentIcon,
+    app,
+    display_identify::windows_screen_number,
+    editor_ui::{self, ButtonKind, SectionHeader},
+    panel,
+    theme::Palette,
+    win::*,
 };
 use sog::{
+    i18n::{self, tr, Locale},
     import::{ImportPreview, ImportSource},
     native::DisplayInfo,
 };
@@ -10,7 +17,6 @@ use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
     fmt::Write,
-    mem::size_of,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     rc::Rc,
@@ -19,10 +25,10 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         System::Com::*,
         UI::{
-            Controls::SetWindowTheme,
+            Controls::{SetWindowTheme, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
             Shell::{
@@ -47,7 +53,19 @@ const TARGET_LABEL: i32 = 410;
 const NOTE: i32 = 411;
 const PICKER_HINT: i32 = 412;
 const IDENTIFY: i32 = 413;
+const TITLE: i32 = 414;
+const SUBTITLE: i32 = 415;
 const STATIC_LITERAL: WINDOW_STYLE = WINDOW_STYLE(0x0080); // SS_NOPREFIX
+const STATIC_ELLIPSIS: WINDOW_STYLE = WINDOW_STYLE(0x4080); // SS_ENDELLIPSIS | SS_NOPREFIX
+const WINDOW_STYLE_FLAGS: WINDOW_STYLE = WINDOW_STYLE(
+    WS_POPUP.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_THICKFRAME.0
+        | WS_MAXIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
+const WINDOW_EX_FLAGS: WINDOW_EX_STYLE = WS_EX_CONTROLPARENT;
 
 struct Screen {
     id: String,
@@ -64,11 +82,16 @@ struct Draft {
 struct Editor {
     owner: HWND,
     focus: HWND,
+    locale: Locale,
     colors: Palette,
     background: HBRUSH,
     surface: HBRUSH,
+    edit_brush: HBRUSH,
     dpi: Cell<u32>,
+    title_font: Cell<HFONT>,
+    section_font: Cell<HFONT>,
     font: Cell<HFONT>,
+    hint_font: Cell<HFONT>,
     targets: Vec<Screen>,
     revision: u64,
     draft: RefCell<Option<Draft>>,
@@ -86,7 +109,11 @@ impl Drop for Editor {
         unsafe {
             let _ = DeleteObject(self.background);
             let _ = DeleteObject(self.surface);
+            let _ = DeleteObject(self.edit_brush);
+            let _ = DeleteObject(self.title_font.get());
+            let _ = DeleteObject(self.section_font.get());
             let _ = DeleteObject(self.font.get());
+            let _ = DeleteObject(self.hint_font.get());
         }
     }
 }
@@ -107,13 +134,45 @@ unsafe fn child(hwnd: HWND, id: i32) -> HWND {
     GetDlgItem(hwnd, id).unwrap_or_default()
 }
 
+fn scale(n: i32, dpi: u32) -> i32 {
+    editor_ui::scale(n, dpi)
+}
+
+fn surface_geometry(client: RECT, dpi: u32) -> ([RECT; 2], [RECT; 2], i32) {
+    let s = |n: i32| scale(n, dpi);
+    let pad = s(20);
+    let footer_h = s(58);
+    let footer_y = (client.bottom - footer_h).max(s(280));
+    let w = (client.right - pad * 2).max(s(240));
+    let top_card_y = s(72);
+    let top_card_h = s(194);
+    let card1 = rect(pad, top_card_y, w, top_card_h);
+    let card2_y = card1.bottom + s(12);
+    let card2_h = (footer_y - s(14) - card2_y).max(s(120));
+    let card2 = rect(pad, card2_y, w, card2_h);
+    let h1 = rect(
+        card1.left + s(16),
+        card1.top + s(12),
+        (w - s(32)).max(1),
+        s(22),
+    );
+    let h2 = rect(
+        card2.left + s(16),
+        card2.top + s(12),
+        (w - s(32)).max(1),
+        s(22),
+    );
+    ([card1, card2], [h1, h2], footer_y)
+}
+
 unsafe fn put(
     hwnd: HWND,
     id: i32,
     class: PCWSTR,
     style: WINDOW_STYLE,
     value: &str,
-) -> Result<(), String> {
+    font_handle: HFONT,
+) -> Result<HWND, String> {
     let editor = state(hwnd).ok_or("导入窗口尚未初始化")?;
     let control = CreateWindowExW(
         WINDOW_EX_STYLE(0),
@@ -122,8 +181,8 @@ unsafe fn put(
         WS_CHILD | WS_VISIBLE | style,
         0,
         0,
-        0,
-        0,
+        1,
+        1,
         hwnd,
         HMENU(id as usize as *mut _),
         instance(),
@@ -133,13 +192,16 @@ unsafe fn put(
     SendMessageW(
         control,
         WM_SETFONT,
-        WPARAM(editor.font.get().0 as usize),
+        WPARAM(font_handle.0 as usize),
         LPARAM(0),
     );
-    if editor.colors.dark {
-        let _ = SetWindowTheme(control, w!("DarkMode_Explorer"), PCWSTR::null());
-    }
-    Ok(())
+    let theme = if editor.colors.dark {
+        w!("DarkMode_Explorer")
+    } else {
+        w!("Explorer")
+    };
+    let _ = SetWindowTheme(control, theme, PCWSTR::null());
+    Ok(control)
 }
 
 pub(crate) unsafe fn show(
@@ -149,6 +211,7 @@ pub(crate) unsafe fn show(
     colors: Palette,
     test: bool,
 ) -> Result<HWND, String> {
+    let locale = i18n::current();
     let mut rows: Vec<_> = displays.iter().collect();
     rows.sort_by_key(|display| windows_screen_number(&display.source).unwrap_or(u32::MAX));
     let mut targets: Vec<Screen> = Vec::new();
@@ -159,16 +222,14 @@ pub(crate) unsafe fn show(
         if targets.iter().any(|row| row.id == id) {
             continue;
         }
-        let number = windows_screen_number(&display.source)
-            .map_or_else(|| display.source.clone(), |value| value.to_string());
-        targets.push(Screen {
-            id,
-            label: format!(
-                "屏幕 {number} · {} · {}",
-                display.name,
-                if display.internal { "内置" } else { "外接" }
-            ),
-        });
+        let label = editor_ui::display_friendly_name(
+            &display.name,
+            &display.source,
+            display.internal,
+            None,
+            locale,
+        );
+        targets.push(Screen { id, label });
     }
     let work = match panel::test_workarea(test)? {
         Some(area) => area,
@@ -176,28 +237,38 @@ pub(crate) unsafe fn show(
     };
     let dpi = GetDpiForWindow(owner).max(96);
     let s = |n: i32| scale(n, dpi);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
     let (width, height) = fit_window_size(
-        (s(632), s(485)),
-        (s(448), s(370)),
+        (s(680), s(560)),
+        (s(520), s(440)),
         work,
-        style,
-        ex_style,
+        WINDOW_STYLE_FLAGS,
+        WINDOW_EX_FLAGS,
         dpi,
     )
-    .ok_or("当前工作区域过小，无法显示导入预览")?;
+    .ok_or_else(|| {
+        tr(
+            locale,
+            "当前工作区域过小，无法显示导入预览",
+            "Work area is too small for Import Preview.",
+        )
+        .to_string()
+    })?;
     register("SOGRustTwinkleImport", Some(proc), HBRUSH::default())?;
     let editor = Rc::new(Editor {
         owner,
         focus: GetFocus(),
+        locale,
         colors,
         targets,
         revision,
         background: CreateSolidBrush(colors.bg),
         surface: CreateSolidBrush(colors.surface),
+        edit_brush: CreateSolidBrush(editor_ui::edit_bg(colors)),
         dpi: Cell::new(dpi),
-        font: Cell::new(font(s(15), 400)),
+        title_font: Cell::new(font(s(20), 600)),
+        section_font: Cell::new(font(s(14), 600)),
+        font: Cell::new(font(s(14), 400)),
+        hint_font: Cell::new(font(s(12), 400)),
         draft: RefCell::new(None),
         notice: RefCell::new(String::new()),
         loading: Cell::new(false),
@@ -207,11 +278,12 @@ pub(crate) unsafe fn show(
         modal: Cell::new(false),
         closing: Cell::new(false),
     });
+    let caption = wide(tr(locale, "导入 Twinkle Tray", "Import Twinkle Tray"));
     let hwnd = CreateWindowExW(
-        ex_style,
+        WINDOW_EX_FLAGS,
         w!("SOGRustTwinkleImport"),
-        w!("导入 Twinkle Tray"),
-        style,
+        PCWSTR(caption.as_ptr()),
+        WINDOW_STYLE_FLAGS,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,
         width,
@@ -225,25 +297,27 @@ pub(crate) unsafe fn show(
     let actual_dpi = GetDpiForWindow(hwnd).max(96);
     if actual_dpi != dpi {
         editor.dpi.set(actual_dpi);
-        let old = editor.font.replace(font(scale(15, actual_dpi), 400));
-        let _ = DeleteObject(old);
+        let old_t = editor.title_font.replace(font(scale(20, actual_dpi), 600));
+        let old_s = editor
+            .section_font
+            .replace(font(scale(14, actual_dpi), 600));
+        let old_b = editor.font.replace(font(scale(14, actual_dpi), 400));
+        let old_h = editor.hint_font.replace(font(scale(12, actual_dpi), 400));
+        for handle in [old_t, old_s, old_b, old_h] {
+            let _ = DeleteObject(handle);
+        }
     }
-    let dark = BOOL::from(colors.dark);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        std::ptr::from_ref(&dark).cast(),
-        size_of::<BOOL>() as u32,
-    );
-    if let Err(error) = create_controls(hwnd) {
+    editor_ui::apply_chrome(hwnd, colors);
+    if let Err(error) = create_controls(hwnd, &editor) {
         let _ = DestroyWindow(hwnd);
         return Err(error);
     }
-    layout(hwnd, editor.dpi.get());
+    layout(hwnd, &editor);
     reset_combo(
         hwnd,
         TARGET,
-        std::iter::once("未绑定").chain(editor.targets.iter().map(|row| row.label.as_str())),
+        std::iter::once(tr(locale, "未绑定", "Unbound"))
+            .chain(editor.targets.iter().map(|row| row.label.as_str())),
     );
     render(hwnd);
     if !editor.closing.get() {
@@ -255,101 +329,224 @@ pub(crate) unsafe fn show(
         }
     }
     if editor.closing.get() {
-        Err("导入窗口已关闭。".into())
+        Err(tr(locale, "导入窗口已关闭。", "Import dialog closed.").into())
     } else {
         Ok(hwnd)
     }
 }
 
-unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
-    let edit = |style| WINDOW_STYLE(style as u32) | WS_TABSTOP | WS_BORDER;
+unsafe fn create_controls(hwnd: HWND, editor: &Editor) -> Result<(), String> {
+    let locale = editor.locale;
+    let body = editor.font.get();
+    let title = editor.title_font.get();
+    let hint = editor.hint_font.get();
+    let edit = |style| WINDOW_STYLE(style as u32) | WS_TABSTOP;
     let combo = WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP;
+    put(
+        hwnd,
+        TITLE,
+        w!("STATIC"),
+        STATIC_LITERAL,
+        tr(
+            locale,
+            "导入 Twinkle Tray 配置",
+            "Import Twinkle Tray Settings",
+        ),
+        title,
+    )?;
+    put(
+        hwnd,
+        SUBTITLE,
+        w!("STATIC"),
+        STATIC_ELLIPSIS,
+        tr(
+            locale,
+            "预览原版配置并逐屏确认映射，导入前会自动备份当前配置。",
+            "Preview settings and confirm display mappings; current config is backed up first.",
+        ),
+        hint,
+    )?;
     put(
         hwnd,
         FILE_LABEL,
         w!("STATIC"),
         STATIC_LITERAL,
-        "原版设置文件",
+        tr(locale, "原版设置文件", "Twinkle Tray settings.json"),
+        body,
     )?;
-    put(hwnd, PATH, w!("EDIT"), edit(ES_AUTOHSCROLL), "")?;
-    for (id, label) in [(BROWSE, "浏览…"), (LOAD, "加载预览")] {
-        put(hwnd, id, w!("BUTTON"), WS_TABSTOP, label)?;
+    put(hwnd, PATH, w!("EDIT"), edit(ES_AUTOHSCROLL), "", body)?;
+    for (id, zh, en) in [(BROWSE, "浏览…", "Browse…"), (LOAD, "加载预览", "Load")] {
+        put(hwnd, id, w!("BUTTON"), WS_TABSTOP, tr(locale, zh, en), body)?;
     }
     put(
         hwnd,
         PICKER_HINT,
         w!("STATIC"),
-        STATIC_LITERAL,
-        "同目录中的 known-displays.json 会一并读取。",
+        STATIC_ELLIPSIS,
+        tr(
+            locale,
+            "同目录中的 known-displays.json 会一并读取。",
+            "known-displays.json in the same folder is read automatically.",
+        ),
+        hint,
     )?;
     put(
         hwnd,
         SOURCE_LABEL,
         w!("STATIC"),
         STATIC_LITERAL,
-        "原版显示器",
+        tr(locale, "原版显示器", "Source display"),
+        body,
     )?;
     put(
         hwnd,
         TARGET_LABEL,
         w!("STATIC"),
         STATIC_LITERAL,
-        "对应的当前显示器",
+        tr(locale, "对应的当前显示器", "Mapped current display"),
+        body,
     )?;
-    put(hwnd, SOURCE, w!("COMBOBOX"), combo, "")?;
-    put(hwnd, TARGET, w!("COMBOBOX"), combo, "")?;
-    put(hwnd, STATUS, w!("STATIC"), STATIC_LITERAL, "")?;
+    put(hwnd, SOURCE, w!("COMBOBOX"), combo, "", body)?;
+    put(hwnd, TARGET, w!("COMBOBOX"), combo, "", body)?;
+    put(hwnd, STATUS, w!("STATIC"), STATIC_ELLIPSIS, "", hint)?;
     put(
         hwnd,
         DETAILS,
         w!("EDIT"),
         edit(ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) | WS_VSCROLL,
         "",
+        body,
     )?;
     put(
         hwnd,
         NOTE,
         w!("STATIC"),
-        STATIC_LITERAL,
-        "备份已有配置后退出，下次打开时加载。自动化总开关保持原设置。",
+        STATIC_ELLIPSIS,
+        tr(
+            locale,
+            "备份已有配置后退出，下次打开时加载。自动化总开关保持原设置。",
+            "Backs up current config and exits; loads on next launch. Automation toggle is preserved.",
+        ),
+        hint,
     )?;
-    put(hwnd, IDENTIFY, w!("BUTTON"), WS_TABSTOP, "识别当前显示器")?;
-    put(hwnd, IDOK.0, w!("BUTTON"), WS_TABSTOP, "导入并退出")?;
-    put(hwnd, IDCANCEL.0, w!("BUTTON"), WS_TABSTOP, "取消")
+    put(
+        hwnd,
+        IDENTIFY,
+        w!("BUTTON"),
+        WS_TABSTOP,
+        tr(locale, "识别当前显示器", "Identify displays"),
+        body,
+    )?;
+    put(
+        hwnd,
+        IDOK.0,
+        w!("BUTTON"),
+        WS_TABSTOP,
+        tr(locale, "导入并退出", "Import & Exit"),
+        body,
+    )?;
+    put(
+        hwnd,
+        IDCANCEL.0,
+        w!("BUTTON"),
+        WS_TABSTOP,
+        tr(locale, "取消", "Cancel"),
+        body,
+    )?;
+    Ok(())
 }
 
-fn scale(n: i32, dpi: u32) -> i32 {
-    (i64::from(n) * i64::from(dpi) / 96) as i32
-}
-
-unsafe fn layout(hwnd: HWND, dpi: u32) {
+unsafe fn layout(hwnd: HWND, editor: &Editor) {
     let mut client = RECT::default();
-    let _ = GetClientRect(hwnd, &mut client);
-    let s = |n| scale(n, dpi);
-    let right = client.right - s(18);
-    let bottom = client.bottom;
-    let left = s(18);
-    let middle = (client.right + s(12)) / 2;
-    for (id, x, y, width, height) in [
-        (FILE_LABEL, left, s(14), right - left, s(23)),
-        (PATH, left, s(40), right - s(184) - left, s(30)),
-        (BROWSE, right - s(176), s(40), s(80), s(30)),
-        (LOAD, right - s(88), s(40), s(88), s(30)),
-        (PICKER_HINT, left, s(76), right - left, s(22)),
-        (SOURCE_LABEL, left, s(108), middle - left - s(12), s(22)),
-        (TARGET_LABEL, middle, s(108), right - middle, s(22)),
-        (SOURCE, left, s(134), middle - left - s(12), s(210)),
-        (TARGET, middle, s(134), right - middle, s(210)),
-        (STATUS, left, s(171), right - left, s(23)),
-        (DETAILS, left, s(199), right - left, bottom - s(294)),
-        (NOTE, left, bottom - s(86), right - left, s(38)),
-        (IDENTIFY, left, bottom - s(44), s(156), s(32)),
-        (IDOK.0, right - s(220), bottom - s(44), s(124), s(32)),
-        (IDCANCEL.0, right - s(88), bottom - s(44), s(88), s(32)),
-    ] {
-        let _ = MoveWindow(child(hwnd, id), x, y, width, height.max(1), false);
+    if GetClientRect(hwnd, &mut client).is_err() {
+        return;
     }
-    let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    let _redraw = WindowRedrawBatch::new(hwnd);
+    let dpi = editor.dpi.get();
+    let s = |n: i32| scale(n, dpi);
+    let pad = s(20);
+    let full_w = (client.right - pad * 2).max(s(200));
+    let ([card1, card2], [h1, h2], footer_y) = surface_geometry(client, dpi);
+    let cx = card1.left + s(16);
+    let cw = (card1.right - card1.left - s(32)).max(s(160));
+    let field_h = s(30);
+    let gap = s(8);
+    let browse_w = s(78);
+    let load_w = s(88);
+    let path_w = (cw - browse_w - load_w - gap * 2).max(s(100));
+    let file_lbl_y = h1.bottom + s(8);
+    let path_y = file_lbl_y + s(21);
+    let hint_y = path_y + field_h + s(5);
+    let map_lbl_y = hint_y + s(22);
+    let map_combo_y = map_lbl_y + s(21);
+    let half_w = ((cw - s(12)) / 2).max(s(80));
+    let col2_x = cx + half_w + s(12);
+
+    let status_y = h2.bottom + s(6);
+    let note_h = s(20);
+    let note_y = card2.bottom - s(10) - note_h;
+    let details_y = status_y + s(22);
+    let details_h = (note_y - s(6) - details_y).max(s(48));
+
+    let btn_h = s(32);
+    let btn_y = footer_y + (client.bottom - footer_y - btn_h) / 2;
+    let id_w = s(142);
+    let cancel_w = s(86);
+    let ok_w = s(112);
+    let cancel_x = client.right - pad - cancel_w;
+    let ok_x = cancel_x - gap - ok_w;
+
+    for (id, x, y, width, height) in [
+        (TITLE, pad, s(12), full_w, s(28)),
+        (SUBTITLE, pad, s(42), full_w, s(20)),
+        (FILE_LABEL, cx, file_lbl_y, cw, s(18)),
+        (PATH, cx, path_y, path_w, field_h),
+        (BROWSE, cx + path_w + gap, path_y, browse_w, field_h),
+        (
+            LOAD,
+            cx + path_w + gap + browse_w + gap,
+            path_y,
+            load_w,
+            field_h,
+        ),
+        (PICKER_HINT, cx, hint_y, cw, s(18)),
+        (SOURCE_LABEL, cx, map_lbl_y, half_w, s(18)),
+        (
+            TARGET_LABEL,
+            col2_x,
+            map_lbl_y,
+            (cw - half_w - s(12)).max(s(80)),
+            s(18),
+        ),
+        (SOURCE, cx, map_combo_y, half_w, s(200)),
+        (
+            TARGET,
+            col2_x,
+            map_combo_y,
+            (cw - half_w - s(12)).max(s(80)),
+            s(200),
+        ),
+        (STATUS, cx, status_y, cw, s(18)),
+        (DETAILS, cx, details_y, cw, details_h),
+        (NOTE, cx, note_y, cw, note_h),
+        (IDENTIFY, pad, btn_y, id_w, btn_h),
+        (IDOK.0, ok_x, btn_y, ok_w, btn_h),
+        (IDCANCEL.0, cancel_x, btn_y, cancel_w, btn_h),
+    ] {
+        let _ = MoveWindow(child(hwnd, id), x, y, width.max(1), height.max(1), false);
+    }
+    editor_ui::style_edit(
+        child(hwnd, PATH),
+        editor.colors,
+        dpi,
+        editor.font.get(),
+        true,
+    );
+    for combo_id in [SOURCE, TARGET] {
+        let c = child(hwnd, combo_id);
+        editor_ui::style_combo(c, editor.colors);
+        editor_ui::set_combo_height(c, field_h);
+    }
 }
 
 unsafe fn reset_combo<'a>(hwnd: HWND, id: i32, values: impl Iterator<Item = &'a str>) {
@@ -465,6 +662,7 @@ fn describe(preview: &ImportPreview, draft: &Draft) -> String {
 
 unsafe fn render(hwnd: HWND) {
     let Some(editor) = state(hwnd) else { return };
+    let locale = editor.locale;
     let _redraw = WindowRedrawBatch::new(hwnd);
     let loading = editor.loading.get();
     let applying = editor.applying.get();
@@ -474,32 +672,59 @@ unsafe fn render(hwnd: HWND) {
         let draft = editor.draft.borrow();
         if stale {
             (
-                "显示器连接已变化",
-                "请关闭此窗口，重新打开导入确认。".into(),
+                tr(locale, "显示器连接已变化", "Display topology changed"),
+                tr(
+                    locale,
+                    "请关闭此窗口，重新打开导入确认。",
+                    "Close and reopen this dialog to refresh displays.",
+                )
+                .into(),
                 false,
                 false,
             )
         } else if loading {
-            ("正在读取原版配置…", String::new(), false, false)
+            (
+                tr(locale, "正在读取原版配置…", "Loading settings…"),
+                String::new(),
+                false,
+                false,
+            )
         } else if let Some(draft) = draft.as_ref() {
             let has_displays = !draft.displays.is_empty();
             match &draft.preview {
                 Ok(preview) => {
                     let can_import = preview.safe_to_apply && preview.has_changes();
                     let status = if !preview.safe_to_apply {
-                        "请处理未绑定或暂不能迁移的项目"
+                        tr(
+                            locale,
+                            "请处理未绑定或暂不能迁移的项目",
+                            "Resolve unbound or unsupported items before importing",
+                        )
                     } else if !preview.has_changes() {
-                        "文件中没有需要迁移的设置"
+                        tr(
+                            locale,
+                            "文件中没有需要迁移的设置",
+                            "No migratable settings found in this file",
+                        )
                     } else {
-                        "已准备好导入"
+                        tr(locale, "已准备好导入", "Ready to import")
                     };
                     (status, describe(preview, draft), has_displays, can_import)
                 }
-                Err(error) => ("请检查显示器绑定", error.clone(), has_displays, false),
+                Err(error) => (
+                    tr(locale, "请检查显示器绑定", "Check display mapping"),
+                    error.clone(),
+                    has_displays,
+                    false,
+                ),
             }
         } else {
             (
-                "选择 Twinkle Tray 的 settings.json",
+                tr(
+                    locale,
+                    "选择 Twinkle Tray 的 settings.json",
+                    "Choose Twinkle Tray's settings.json",
+                ),
                 String::new(),
                 false,
                 false,
@@ -513,7 +738,11 @@ unsafe fn render(hwnd: HWND) {
     set_text(
         child(hwnd, STATUS),
         if applying {
-            "正在完成恢复、备份并保存…"
+            tr(
+                locale,
+                "正在完成恢复、备份并保存…",
+                "Backing up and applying import…",
+            )
         } else {
             status
         },
@@ -536,7 +765,7 @@ unsafe fn render(hwnd: HWND) {
     }
 }
 
-unsafe fn choose_file(owner: HWND) -> windows::core::Result<Option<OsString>> {
+unsafe fn choose_file(owner: HWND, locale: Locale) -> windows::core::Result<Option<OsString>> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -553,7 +782,12 @@ unsafe fn choose_file(owner: HWND) -> windows::core::Result<Option<OsString>> {
         None
     };
     let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-    dialog.SetTitle(w!("选择 Twinkle Tray 设置文件"))?;
+    let title = wide(tr(
+        locale,
+        "选择 Twinkle Tray 设置文件",
+        "Select Twinkle Tray Settings",
+    ));
+    dialog.SetTitle(PCWSTR(title.as_ptr()))?;
     dialog.SetDefaultExtension(w!("json"))?;
     dialog.SetOptions(
         dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT,
@@ -610,7 +844,12 @@ unsafe fn load(hwnd: HWND, editor: &Editor) {
             Err(error) => *editor.notice.borrow_mut() = error,
         }
     } else {
-        *editor.notice.borrow_mut() = "请选择原版设置文件，或粘贴该文件的完整路径。".into();
+        *editor.notice.borrow_mut() = tr(
+            editor.locale,
+            "请选择原版设置文件，或粘贴该文件的完整路径。",
+            "Select the settings file or paste its full path.",
+        )
+        .into();
     }
     render(hwnd);
 }
@@ -734,39 +973,144 @@ unsafe extern "system" fn proc(
     };
     match message {
         WM_ERASEBKGND => return LRESULT(1),
-        WM_PAINT => {
-            let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut paint);
-            FillRect(dc, &paint.rcPaint, editor.background);
-            let _ = EndPaint(hwnd, &paint);
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lparam.0 as *mut MINMAXINFO);
+            let dpi = editor.dpi.get();
+            let (min_w, min_h) = window_outer_size(
+                scale(520, dpi),
+                scale(440, dpi),
+                WINDOW_STYLE_FLAGS,
+                WINDOW_EX_FLAGS,
+                dpi,
+            );
+            info.ptMinTrackSize.x = min_w;
+            info.ptMinTrackSize.y = min_h;
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_SIZE => layout(hwnd, &editor),
+        WM_PAINT => {
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let dpi = editor.dpi.get();
+            let (cards, header_rects, footer_y) = surface_geometry(client, dpi);
+            let headers = [
+                SectionHeader {
+                    area: header_rects[0],
+                    title: tr(
+                        editor.locale,
+                        "配置来源与屏幕映射",
+                        "Source & Display Mapping",
+                    ),
+                    icon: Some(FluentIcon::Display),
+                },
+                SectionHeader {
+                    area: header_rects[1],
+                    title: tr(editor.locale, "迁移预览", "Migration Preview"),
+                    icon: Some(FluentIcon::Settings),
+                },
+            ];
+            editor_ui::paint_surface_ex(
+                hwnd,
+                editor.colors,
+                dpi,
+                &cards,
+                &headers,
+                editor.section_font.get(),
+                Some(footer_y),
+            );
+        }
+        WM_NOTIFY => {
+            if lparam.0 != 0 {
+                let hdr = &*(lparam.0 as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW {
+                    let draw = &*(lparam.0 as *const NMCUSTOMDRAW);
+                    let id = hdr.idFrom as i32;
+                    let (kind, on_card, backdrop) = match id {
+                        BROWSE | LOAD => (ButtonKind::Secondary, true, editor.colors.surface),
+                        IDENTIFY => (
+                            ButtonKind::Secondary,
+                            false,
+                            editor_ui::footer_bg(editor.colors),
+                        ),
+                        x if x == IDOK.0 => (
+                            ButtonKind::Primary,
+                            false,
+                            editor_ui::footer_bg(editor.colors),
+                        ),
+                        x if x == IDCANCEL.0 => (
+                            ButtonKind::Secondary,
+                            false,
+                            editor_ui::footer_bg(editor.colors),
+                        ),
+                        _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+                    };
+                    return editor_ui::custom_draw_button_with_backdrop(
+                        draw,
+                        editor.colors,
+                        editor.dpi.get(),
+                        editor.font.get(),
+                        kind,
+                        on_card,
+                        backdrop,
+                    );
+                }
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        WM_CTLCOLOREDIT => {
             let dc = HDC(wparam.0 as *mut _);
-            let surface =
-                message != WM_CTLCOLORSTATIC || lparam.0 == child(hwnd, DETAILS).0 as isize;
+            let id = GetDlgCtrlID(HWND(lparam.0 as *mut _));
             SetTextColor(dc, editor.colors.ink);
-            SetBkColor(
+            if id == PATH {
+                let bg = editor_ui::edit_bg(editor.colors);
+                SetBkColor(dc, bg);
+                return LRESULT(editor.edit_brush.0 as isize);
+            }
+            SetBkColor(dc, editor.colors.surface);
+            return LRESULT(editor.surface.0 as isize);
+        }
+        WM_CTLCOLORLISTBOX => {
+            let dc = HDC(wparam.0 as *mut _);
+            SetTextColor(dc, editor.colors.ink);
+            SetBkColor(dc, editor.colors.surface);
+            return LRESULT(editor.surface.0 as isize);
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = HDC(wparam.0 as *mut _);
+            let id = GetDlgCtrlID(HWND(lparam.0 as *mut _));
+            if matches!(id, TITLE | SUBTITLE) {
+                SetTextColor(
+                    dc,
+                    if id == SUBTITLE {
+                        editor.colors.secondary
+                    } else {
+                        editor.colors.ink
+                    },
+                );
+                SetBkColor(dc, editor.colors.bg);
+                return LRESULT(editor.background.0 as isize);
+            }
+            let muted = matches!(id, PICKER_HINT | STATUS | NOTE);
+            SetTextColor(
                 dc,
-                if surface {
-                    editor.colors.surface
+                if muted {
+                    editor.colors.secondary
                 } else {
-                    editor.colors.bg
+                    editor.colors.ink
                 },
             );
-            return LRESULT(
-                if surface {
-                    editor.surface
-                } else {
-                    editor.background
-                }
-                .0 as isize,
-            );
+            SetBkColor(dc, editor.colors.surface);
+            return LRESULT(editor.surface.0 as isize);
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 as u16 as u32).max(96);
             editor.dpi.set(dpi);
-            let old = editor.font.replace(font(scale(15, dpi), 400));
+            let old_t = editor.title_font.replace(font(scale(20, dpi), 600));
+            let old_s = editor.section_font.replace(font(scale(14, dpi), 600));
+            let old_b = editor.font.replace(font(scale(14, dpi), 400));
+            let old_h = editor.hint_font.replace(font(scale(12, dpi), 400));
             for id in [
+                TITLE,
+                SUBTITLE,
                 FILE_LABEL,
                 PATH,
                 BROWSE,
@@ -783,14 +1127,16 @@ unsafe extern "system" fn proc(
                 IDOK.0,
                 IDCANCEL.0,
             ] {
-                SendMessageW(
-                    child(hwnd, id),
-                    WM_SETFONT,
-                    WPARAM(editor.font.get().0 as usize),
-                    LPARAM(1),
-                );
+                let f = match id {
+                    TITLE => editor.title_font.get(),
+                    SUBTITLE | PICKER_HINT | STATUS | NOTE => editor.hint_font.get(),
+                    _ => editor.font.get(),
+                };
+                SendMessageW(child(hwnd, id), WM_SETFONT, WPARAM(f.0 as usize), LPARAM(0));
             }
-            let _ = DeleteObject(old);
+            for handle in [old_t, old_s, old_b, old_h] {
+                let _ = DeleteObject(handle);
+            }
             if lparam.0 != 0 {
                 let bounds = &*(lparam.0 as *const RECT);
                 let mut left = bounds.left;
@@ -815,7 +1161,7 @@ unsafe extern "system" fn proc(
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
-            layout(hwnd, dpi);
+            layout(hwnd, &editor);
         }
         WM_COMMAND => {
             let id = wparam.0 as u16 as i32;
@@ -824,7 +1170,7 @@ unsafe extern "system" fn proc(
                 return LRESULT(0);
             }
             match (id, event) {
-                (BROWSE, BN_CLICKED) => match choose_file(hwnd) {
+                (BROWSE, BN_CLICKED) => match choose_file(hwnd, editor.locale) {
                     Ok(Some(path)) if IsWindow(hwnd).as_bool() => {
                         let path: Vec<_> = path.encode_wide().chain(Some(0)).collect();
                         let _ = SetWindowTextW(child(hwnd, PATH), PCWSTR(path.as_ptr()));

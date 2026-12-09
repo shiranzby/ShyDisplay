@@ -1,25 +1,30 @@
-use crate::{app, editor_ui, panel, theme::Palette, win::*};
+//! Native editor for display property (VCP / HDR white level) and preset hotkeys.
+use crate::{
+    antialias::FluentIcon,
+    app,
+    editor_ui::{self, ButtonKind, SectionHeader},
+    panel,
+    theme::Palette,
+    win::*,
+};
 use sog::{
     config::{valid_display_id, Config, Hotkey, VcpHotkey},
+    i18n::{self, t, tr, Locale},
     native::DisplayInfo,
     preset::{BrightnessPreset, PresetHotkey},
     vcp::{VcpAdjustment, VcpProperty},
 };
 use std::{
     cell::{Cell, RefCell},
-    mem::size_of,
     rc::Rc,
 };
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         UI::{
-            Controls::{
-                SetWindowTheme, DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_DISABLED, ODS_FOCUS,
-                ODS_SELECTED,
-            },
+            Controls::{EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL,
@@ -31,6 +36,8 @@ use windows::{
     },
 };
 
+const LBL_TITLE: i32 = 379;
+const LBL_SUBTITLE: i32 = 380;
 const BINDINGS: i32 = 381;
 const DISPLAY: i32 = 382;
 const IDENTITY: i32 = 383;
@@ -44,27 +51,81 @@ const NEW: i32 = 390;
 const PRESET_TARGET: i32 = 391;
 const VALUE_LABEL: i32 = 392;
 const VALUE_HINT: i32 = 393;
-const BINDINGS_LABEL: i32 = 394;
 const ACTION_LABEL: i32 = 395;
 const TARGET_LABEL: i32 = 396;
 const KEY_LABEL: i32 = 397;
+const CAP_HINT: i32 = 398;
+
+const DM_GETDEFID: u32 = WM_USER;
+const DC_HASDEFID: usize = 0x534B;
+
 const PROPERTIES: [VcpProperty; 3] = [
     VcpProperty::Contrast,
     VcpProperty::Volume,
     VcpProperty::SdrWhiteLevel,
 ];
 const PRESET_ACTION: usize = PROPERTIES.len();
+
 const COMBO: WINDOW_STYLE = WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0);
 const STATIC_LITERAL: WINDOW_STYLE = WINDOW_STYLE(0x0080); // SS_NOPREFIX
-const STYLE: WINDOW_STYLE =
-    WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_CONTROLPARENT.0);
+const STATIC_CENTER: WINDOW_STYLE = WINDOW_STYLE(0x0280); // SS_CENTERIMAGE | SS_NOPREFIX
+const STATIC_ELLIPSIS: WINDOW_STYLE = WINDOW_STYLE(0x4080); // SS_ENDELLIPSIS | SS_NOPREFIX
+const STATIC_STATUS: WINDOW_STYLE = WINDOW_STYLE(0x4280); // SS_ENDELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_POPUP.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_THICKFRAME.0
+        | WS_MAXIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
+const EX_STYLE: WINDOW_EX_STYLE = WS_EX_CONTROLPARENT;
+
+const PREF_CLIENT_W: i32 = 600;
+const PREF_CLIENT_H: i32 = 490;
+const MIN_CLIENT_W: i32 = 520;
+const MIN_CLIENT_H: i32 = 440;
+
+const ALL_CONTROLS: [i32; 21] = [
+    LBL_TITLE,
+    LBL_SUBTITLE,
+    BINDINGS,
+    NEW,
+    REMOVE,
+    ACTION_LABEL,
+    PROPERTY,
+    ACTION,
+    TARGET_LABEL,
+    DISPLAY,
+    PRESET_TARGET,
+    IDENTITY,
+    VALUE_LABEL,
+    VALUE,
+    VALUE_HINT,
+    KEY_LABEL,
+    CAPTURE,
+    CAP_HINT,
+    STATUS,
+    IDOK.0,
+    IDCANCEL.0,
+];
 
 fn strip_hdr_prefix(id: &str) -> &str {
     if id.len() >= 4 && id[..4].eq_ignore_ascii_case("hdr:") {
         &id[4..]
     } else {
         id
+    }
+}
+
+fn property_label(property: VcpProperty, locale: Locale) -> &'static str {
+    match property {
+        VcpProperty::Contrast => tr(locale, "对比度", "Contrast"),
+        VcpProperty::Volume => tr(locale, "音量", "Volume"),
+        VcpProperty::SdrWhiteLevel => tr(locale, "HDR/SDR 白级", "HDR/SDR white level"),
+        VcpProperty::InputSource => tr(locale, "输入源", "Input source"),
+        VcpProperty::PowerState => tr(locale, "电源状态", "Power state"),
+        VcpProperty::Custom(_) => tr(locale, "自定义 VCP", "Custom VCP"),
     }
 }
 
@@ -101,7 +162,12 @@ struct Editor {
     palette: Palette,
     background: HBRUSH,
     surface: HBRUSH,
+    control_brush: HBRUSH,
+    footer_brush: HBRUSH,
     font: Cell<HFONT>,
+    title_font: Cell<HFONT>,
+    section_font: Cell<HFONT>,
+    hint_font: Cell<HFONT>,
     dpi: Cell<u32>,
     devices: Vec<(String, String, bool)>,
     presets: Vec<PresetChoice>,
@@ -119,7 +185,12 @@ impl Drop for Editor {
         unsafe {
             let _ = DeleteObject(self.background);
             let _ = DeleteObject(self.surface);
+            let _ = DeleteObject(self.control_brush);
+            let _ = DeleteObject(self.footer_brush);
             let _ = DeleteObject(self.font.get());
+            let _ = DeleteObject(self.title_font.get());
+            let _ = DeleteObject(self.section_font.get());
+            let _ = DeleteObject(self.hint_font.get());
         }
     }
 }
@@ -136,6 +207,10 @@ unsafe fn editor(hwnd: HWND) -> Option<Rc<Editor>> {
 
 unsafe fn control(hwnd: HWND, id: i32) -> HWND {
     GetDlgItem(hwnd, id).unwrap_or_default()
+}
+
+fn scale_px(value: i32, dpi: u32) -> i32 {
+    editor_ui::scale(value, dpi)
 }
 
 unsafe fn selected(hwnd: HWND, id: i32) -> Option<usize> {
@@ -156,7 +231,11 @@ unsafe fn combo_item(combo: HWND, caption: &str) -> Result<(), String> {
     )
     .0 < 0
     {
-        return Err("无法填充高级显示快捷键列表".into());
+        return Err(t(
+            "无法填充显示器属性快捷键列表",
+            "Failed to populate display property hotkey list.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -168,17 +247,16 @@ unsafe fn widget(
     class: PCWSTR,
     caption: &str,
     style: WINDOW_STYLE,
-    area: RECT,
 ) -> Result<HWND, String> {
     let child = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class,
         PCWSTR(wide(caption).as_ptr()),
         WS_CHILD | WS_VISIBLE | style,
-        area.left,
-        area.top,
-        area.right - area.left,
-        area.bottom - area.top,
+        0,
+        0,
+        10,
+        10,
         hwnd,
         HMENU(id as usize as *mut _),
         instance(),
@@ -191,16 +269,11 @@ unsafe fn widget(
         WPARAM(state.font.get().0 as usize),
         LPARAM(0),
     );
-    let scheme = if state.palette.dark {
-        w!("DarkMode_Explorer")
-    } else {
-        w!("Explorer")
-    };
-    let _ = SetWindowTheme(child, scheme, PCWSTR::null());
     Ok(child)
 }
 
 fn devices(displays: &[DisplayInfo], cfg: &Config) -> Result<Vec<(String, String, bool)>, String> {
+    let locale = i18n::current();
     let preferred_name = |id: &str| {
         cfg.display_preference_for(id)
             .map(|preference| preference.name.as_str())
@@ -215,24 +288,18 @@ fn devices(displays: &[DisplayInfo], cfg: &Config) -> Result<Vec<(String, String
             .iter()
             .any(|(id, _, _)| id.eq_ignore_ascii_case(&display.id))
         {
-            return Err("显示器身份重复，请刷新后重试".into());
+            return Err(t(
+                "显示器身份重复，请刷新后重试",
+                "Duplicate display identity. Refresh displays and try again.",
+            )
+            .into());
         }
-        let name = preferred_name(&display.id).unwrap_or(&display.name);
-        let label = display.source.rsplit_once("DISPLAY").map_or_else(
-            || {
-                if display.internal {
-                    format!("内置 · {name}")
-                } else {
-                    name.to_owned()
-                }
-            },
-            |(_, index)| {
-                if display.internal {
-                    format!("屏幕 {index} · 内置 · {name}")
-                } else {
-                    format!("屏幕 {index} · {name}")
-                }
-            },
+        let label = editor_ui::display_friendly_name(
+            &display.name,
+            &display.source,
+            display.internal,
+            preferred_name(&display.id),
+            locale,
         );
         devices.push((display.id.clone(), label, display.internal));
     }
@@ -242,29 +309,34 @@ fn devices(displays: &[DisplayInfo], cfg: &Config) -> Result<Vec<(String, String
             id.eq_ignore_ascii_case(&binding.device_id) || id.eq_ignore_ascii_case(bare)
         }) {
             let fallback = if binding.property == VcpProperty::SdrWhiteLevel {
-                "显示器"
+                tr(locale, "显示器", "Display")
             } else {
-                "外接显示器"
+                tr(locale, "外接显示器", "External display")
             };
             let name = preferred_name(bare).unwrap_or(fallback);
-            devices.push((
-                binding.device_id.clone(),
-                format!("{name}（未连接）"),
-                false,
-            ));
+            let label = match locale {
+                Locale::Zh => format!("{name}（未连接）"),
+                Locale::En => format!("{name} (Offline)"),
+            };
+            devices.push((binding.device_id.clone(), label, false));
         }
     }
     Ok(devices)
 }
 
 fn preset_choices(presets: &[BrightnessPreset], bindings: &[PresetHotkey]) -> Vec<PresetChoice> {
+    let locale = i18n::current();
     let mut choices = presets
         .iter()
         .map(|preset| {
             let unavailable = if !preset.enabled {
-                Some("已停用")
+                Some(tr(locale, "已停用", "Disabled"))
             } else if !preset.is_available() {
-                Some("没有亮度或主题目标")
+                Some(tr(
+                    locale,
+                    "没有亮度或主题目标",
+                    "No brightness or theme target",
+                ))
             } else {
                 None
             };
@@ -277,7 +349,10 @@ fn preset_choices(presets: &[BrightnessPreset], bindings: &[PresetHotkey]) -> Ve
                 preset.name.clone()
             };
             if let Some(reason) = unavailable {
-                label.push_str(&format!("（{reason}）"));
+                match locale {
+                    Locale::Zh => label.push_str(&format!("（{reason}）")),
+                    Locale::En => label.push_str(&format!(" ({reason})")),
+                }
             }
             PresetChoice {
                 id: preset.id.clone(),
@@ -288,10 +363,14 @@ fn preset_choices(presets: &[BrightnessPreset], bindings: &[PresetHotkey]) -> Ve
         .collect::<Vec<_>>();
     for binding in bindings {
         if preset_selection(&choices, Some(&binding.preset_id)).is_none() {
+            let label = match locale {
+                Locale::Zh => format!("已删除预设 · {}", binding.preset_id),
+                Locale::En => format!("Deleted preset · {}", binding.preset_id),
+            };
             choices.push(PresetChoice {
                 id: binding.preset_id.clone(),
-                label: format!("已删除预设 · {}", binding.preset_id),
-                unavailable: Some("已删除"),
+                label,
+                unavailable: Some(tr(locale, "已删除", "Deleted")),
             });
         }
     }
@@ -332,16 +411,21 @@ pub(crate) unsafe fn show(
         window_work_area(owner)?
     };
     let dpi = GetDpiForWindow(owner).max(96);
-    let s = |value: i32| (i64::from(value) * i64::from(dpi) / 96) as i32;
+    let s = |value: i32| scale_px(value, dpi);
     let (width, height) = fit_window_size(
-        (s(584), s(386)),
-        (s(442), s(356)),
+        (s(PREF_CLIENT_W), s(PREF_CLIENT_H)),
+        (s(MIN_CLIENT_W), s(MIN_CLIENT_H)),
         work,
         STYLE,
         EX_STYLE,
         dpi,
     )
-    .ok_or("当前显示区域过小，无法打开高级显示快捷键")?;
+    .ok_or_else(|| {
+        t(
+            "当前显示区域过小，无法打开显示器属性快捷键",
+            "Display work area is too small to open Display Property Hotkeys.",
+        )
+    })?;
     register("SOGRustVcpHotkeyEditor", Some(proc), HBRUSH::default())?;
     let state = Rc::new(Editor {
         owner,
@@ -349,7 +433,12 @@ pub(crate) unsafe fn show(
         palette,
         background: CreateSolidBrush(palette.bg),
         surface: CreateSolidBrush(palette.surface),
-        font: Cell::new(font(s(15), 400)),
+        control_brush: CreateSolidBrush(editor_ui::edit_bg(palette)),
+        footer_brush: CreateSolidBrush(editor_ui::footer_bg(palette)),
+        font: Cell::new(font(s(14), 400)),
+        title_font: Cell::new(font(s(20), 600)),
+        section_font: Cell::new(font(s(14), 600)),
+        hint_font: Cell::new(font(s(12), 400)),
         dpi: Cell::new(dpi),
         devices,
         presets,
@@ -364,7 +453,7 @@ pub(crate) unsafe fn show(
     let hwnd = CreateWindowExW(
         EX_STYLE,
         w!("SOGRustVcpHotkeyEditor"),
-        w!("高级显示快捷键"),
+        PCWSTR(wide(t("显示器属性快捷键", "Display Property Hotkeys")).as_ptr()),
         STYLE,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,
@@ -379,22 +468,23 @@ pub(crate) unsafe fn show(
     let actual_dpi = GetDpiForWindow(hwnd).max(96);
     if actual_dpi != dpi {
         state.dpi.set(actual_dpi);
-        let old = state
-            .font
-            .replace(font((15i64 * i64::from(actual_dpi) / 96) as i32, 400));
-        let _ = DeleteObject(old);
+        let old = state.font.replace(font(scale_px(14, actual_dpi), 400));
+        let old_title = state
+            .title_font
+            .replace(font(scale_px(20, actual_dpi), 600));
+        let old_sec = state
+            .section_font
+            .replace(font(scale_px(14, actual_dpi), 600));
+        let old_hint = state.hint_font.replace(font(scale_px(12, actual_dpi), 400));
+        for h in [old, old_title, old_sec, old_hint] {
+            let _ = DeleteObject(h);
+        }
     }
     if let Err(error) = children(hwnd, &state) {
         let _ = DestroyWindow(hwnd);
         return Err(error);
     }
-    let dark = BOOL::from(palette.dark);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        std::ptr::from_ref(&dark).cast(),
-        size_of::<BOOL>() as u32,
-    );
+    editor_ui::apply_chrome(hwnd, palette);
     if !test && !state.closing.get() {
         if IsWindowEnabled(owner).as_bool() {
             let _ = EnableWindow(owner, false);
@@ -414,137 +504,331 @@ pub(crate) unsafe fn show(
         }
     }
     if state.closing.get() {
-        return Err("高级显示快捷键窗口已关闭".into());
+        return Err(t(
+            "显示器属性快捷键窗口已关闭",
+            "Display Property Hotkeys window was closed.",
+        )
+        .into());
     }
     Ok(hwnd)
 }
 
+fn card_geometry(client: RECT, dpi: u32) -> ([RECT; 2], [SectionHeader<'static>; 2], i32) {
+    let s = |v: i32| scale_px(v, dpi);
+    let pad = s(18);
+    let extra = (client.bottom - s(MIN_CLIENT_H)).clamp(0, s(50));
+    let header_h = s(58) + extra / 8;
+    let footer_h = s(54) + extra / 25;
+    let footer_y = (client.bottom - footer_h).max(header_h + s(310));
+    let card_gap = s(10) + extra / 25;
+    let bottom_gap = s(10) + extra / 25;
+    let card_w = (client.right - pad * 2).max(1);
+    let c1_h = s(78);
+    let card1 = rect(pad, header_h, card_w, c1_h);
+    let c2_top = card1.bottom + card_gap;
+    let c2_h = (footer_y - bottom_gap - c2_top).max(s(226));
+    let card2 = rect(pad, c2_top, card_w, c2_h);
+    let headers = [
+        SectionHeader {
+            area: rect(
+                card1.left + s(14),
+                card1.top + s(10),
+                (card_w - s(28)).max(1),
+                s(20),
+            ),
+            title: t("热键列表", "Hotkeys"),
+            icon: Some(FluentIcon::Keyboard),
+        },
+        SectionHeader {
+            area: rect(
+                card2.left + s(14),
+                card2.top + s(10),
+                (card_w - s(28)).max(1),
+                s(20),
+            ),
+            title: t("动作与按键设置", "Action & Shortcut"),
+            icon: Some(FluentIcon::Settings),
+        },
+    ];
+    ([card1, card2], headers, footer_y)
+}
+
 unsafe fn layout(hwnd: HWND, state: &Editor) {
     let dpi = state.dpi.get().max(96);
-    let s = |value: i32| (i64::from(value) * i64::from(dpi) / 96) as i32;
+    let s = |value: i32| scale_px(value, dpi);
     let mut client = RECT::default();
-    if GetClientRect(hwnd, &mut client).is_err() {
+    if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
         return;
     }
-    let left = s(20);
-    let right = client.right - left;
-    let field = left + s(96);
-    let width = (right - field).max(s(160));
-    let half = (width - s(8)) / 2;
-    let footer = client.bottom - s(54);
-    let mv = |id: i32, r: RECT| {
+    let pad = s(18);
+    let extra = (client.bottom - s(MIN_CLIENT_H)).clamp(0, s(50));
+    let ([card1, card2], _, footer_y) = card_geometry(client, dpi);
+
+    let in_pad = s(14);
+    let r_left = card1.left + in_pad;
+    let r_right = card1.right - in_pad;
+    let row_h = s(30);
+
+    // Card 1 toolbar row: BINDINGS combo + NEW + REMOVE
+    let tool_y = card1.top + s(36);
+    let del_w = s(70);
+    let new_w = s(88);
+    let tool_gap = s(8);
+    let del_x = r_right - del_w;
+    let new_x = del_x - tool_gap - new_w;
+    let bindings_w = (new_x - tool_gap - r_left).max(s(120));
+
+    // Card 2 rows: Action, Target (+ identity), Value, Capture, Capability hint
+    let label_w = s(88);
+    let field_x = r_left + label_w + s(10);
+    let field_w = (r_right - field_x).max(s(180));
+    let half_w = (field_w - s(8)) / 2;
+
+    let c2_start = card2.top + s(36);
+    let c2_avail = (card2.bottom - s(10) - c2_start).max(s(180));
+    let row_gap = ((c2_avail - s(166)) / 4).clamp(s(5), s(12));
+    let y_action = c2_start;
+    let y_target = y_action + row_h + row_gap;
+    let y_ident = y_target + row_h + s(3);
+    let y_value = y_ident + s(18) + row_gap;
+    let y_key = y_value + row_h + row_gap;
+    let capture_h = s(32);
+    let y_cap_hint = y_key + capture_h + s(5);
+
+    let val_w = s(84);
+    let val_hint_x = field_x + val_w + s(10);
+    let val_hint_w = (r_right - val_hint_x).max(s(80));
+
+    // Tinted footer strip: status on left, Save + Close on right
+    let btn_h = s(32);
+    let btn_w = s(94);
+    let btn_y = footer_y + ((client.bottom - footer_y - btn_h) / 2).max(s(8));
+    let close_x = client.right - pad - btn_w;
+    let save_x = close_x - s(10) - btn_w;
+    let status_w = (save_x - s(12) - pad).max(1);
+
+    let title_y = s(10) + extra / 25;
+    let sub_y = title_y + s(26);
+
+    let target_area = rect(field_x, y_target, field_w, s(200));
+    for (id, area) in [
+        (
+            LBL_TITLE,
+            rect(pad, title_y, (client.right - pad * 2).max(1), s(26)),
+        ),
+        (
+            LBL_SUBTITLE,
+            rect(pad, sub_y, (client.right - pad * 2).max(1), s(18)),
+        ),
+        (BINDINGS, rect(r_left, tool_y, bindings_w, s(210))),
+        (NEW, rect(new_x, tool_y, new_w, row_h)),
+        (REMOVE, rect(del_x, tool_y, del_w, row_h)),
+        (ACTION_LABEL, rect(r_left, y_action, label_w, row_h)),
+        (PROPERTY, rect(field_x, y_action, half_w, s(160))),
+        (
+            ACTION,
+            rect(
+                field_x + half_w + s(8),
+                y_action,
+                field_w - half_w - s(8),
+                s(160),
+            ),
+        ),
+        (TARGET_LABEL, rect(r_left, y_target, label_w, row_h)),
+        (DISPLAY, target_area),
+        (PRESET_TARGET, target_area),
+        (IDENTITY, rect(field_x, y_ident, field_w, s(18))),
+        (VALUE_LABEL, rect(r_left, y_value, label_w, row_h)),
+        (VALUE, rect(field_x, y_value, val_w, row_h)),
+        (VALUE_HINT, rect(val_hint_x, y_value, val_hint_w, row_h)),
+        (KEY_LABEL, rect(r_left, y_key, label_w, capture_h)),
+        (CAPTURE, rect(field_x, y_key, field_w, capture_h)),
+        (CAP_HINT, rect(field_x, y_cap_hint, field_w, s(18))),
+        (STATUS, rect(pad, btn_y, status_w, btn_h)),
+        (IDOK.0, rect(save_x, btn_y, btn_w, btn_h)),
+        (IDCANCEL.0, rect(close_x, btn_y, btn_w, btn_h)),
+    ] {
         let h = control(hwnd, id);
         if !h.0.is_null() {
-            let _ = MoveWindow(h, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+            let _ = MoveWindow(
+                h,
+                area.left,
+                area.top,
+                (area.right - area.left).max(1),
+                (area.bottom - area.top).max(1),
+                false,
+            );
         }
-    };
-    for (id, y) in [
-        (BINDINGS_LABEL, 23),
-        (ACTION_LABEL, 73),
-        (TARGET_LABEL, 122),
-        (VALUE_LABEL, 184),
-        (KEY_LABEL, 231),
-    ] {
-        mv(id, rect(left, s(y), s(90), s(24)));
     }
-    mv(
-        BINDINGS,
-        rect(field, s(18), (width - s(80)).max(s(80)), s(210)),
+
+    for combo_id in [BINDINGS, PROPERTY, ACTION, DISPLAY, PRESET_TARGET] {
+        let combo = control(hwnd, combo_id);
+        editor_ui::style_combo(combo, state.palette);
+        editor_ui::set_combo_height(combo, row_h);
+    }
+    editor_ui::style_edit(
+        control(hwnd, VALUE),
+        state.palette,
+        dpi,
+        state.font.get(),
+        true,
     );
-    mv(REMOVE, rect(right - s(72), s(10), s(72), s(44)));
-    mv(PROPERTY, rect(field, s(68), half, s(120)));
-    mv(
-        ACTION,
-        rect(field + half + s(8), s(68), width - half - s(8), s(120)),
+    let _ = RedrawWindow(
+        hwnd,
+        None,
+        None,
+        RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
     );
-    let target_area = rect(field, s(117), width, s(190));
-    mv(DISPLAY, target_area);
-    mv(PRESET_TARGET, target_area);
-    mv(IDENTITY, rect(field, s(148), width, s(24)));
-    mv(VALUE, rect(field, s(178), s(77), s(30)));
-    mv(
-        VALUE_HINT,
-        rect(field + s(88), s(184), (width - s(88)).max(s(60)), s(24)),
-    );
-    mv(CAPTURE, rect(field, s(220), width, s(44)));
-    mv(
-        STATUS,
-        rect(left, s(274), right - left, (footer - s(280)).max(s(24))),
-    );
-    mv(NEW, rect(left, footer, s(100), s(44)));
-    mv(IDOK.0, rect(right - s(184), footer, s(88), s(44)));
-    mv(IDCANCEL.0, rect(right - s(88), footer, s(88), s(44)));
 }
 
 unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
-    let empty = rect(0, 0, 10, 10);
-    let add =
-        |id, class, caption, style, area| widget(hwnd, state, id, class, caption, style, area);
+    let locale = i18n::current();
+    let add = |id, class, caption, style| widget(hwnd, state, id, class, caption, style);
+
+    let title = add(
+        LBL_TITLE,
+        w!("STATIC"),
+        tr(locale, "显示器属性快捷键", "Display Property Hotkeys"),
+        STATIC_LITERAL,
+    )?;
+    SendMessageW(
+        title,
+        WM_SETFONT,
+        WPARAM(state.title_font.get().0 as usize),
+        LPARAM(0),
+    );
+    let subtitle = add(
+        LBL_SUBTITLE,
+        w!("STATIC"),
+        tr(
+            locale,
+            "为外接显示器对比度、音量、HDR 白级或亮度预设绑定全局键盘快捷键。",
+            "Bind global keyboard shortcuts to monitor contrast, volume, HDR white level, or presets.",
+        ),
+        STATIC_ELLIPSIS,
+    )?;
+    SendMessageW(
+        subtitle,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+
+    add(BINDINGS, w!("COMBOBOX"), "", COMBO)?;
+    add(NEW, w!("BUTTON"), tr(locale, "新建热键", "New"), WS_TABSTOP)?;
+    add(
+        REMOVE,
+        w!("BUTTON"),
+        tr(locale, "删除", "Delete"),
+        WS_TABSTOP,
+    )?;
+
     for (id, name) in [
-        (BINDINGS_LABEL, "热键列表"),
-        (ACTION_LABEL, "动作"),
-        (TARGET_LABEL, "目标"),
-        (VALUE_LABEL, "原始值"),
-        (KEY_LABEL, "快捷键"),
+        (ACTION_LABEL, tr(locale, "动作", "Action")),
+        (TARGET_LABEL, tr(locale, "目标屏幕", "Display")),
+        (VALUE_LABEL, tr(locale, "参数值", "Value")),
+        (KEY_LABEL, tr(locale, "快捷键", "Shortcut")),
     ] {
-        add(id, w!("STATIC"), name, STATIC_LITERAL, empty)?;
+        add(id, w!("STATIC"), name, STATIC_CENTER)?;
     }
-    add(BINDINGS, w!("COMBOBOX"), "", COMBO, empty)?;
-    add(REMOVE, w!("BUTTON"), "删除", WS_TABSTOP, empty)?;
-    let properties = add(PROPERTY, w!("COMBOBOX"), "", COMBO, empty)?;
+
+    let properties = add(PROPERTY, w!("COMBOBOX"), "", COMBO)?;
     for property in PROPERTIES {
-        combo_item(properties, property.label())?;
+        combo_item(properties, property_label(property, locale))?;
     }
-    combo_item(properties, "应用亮度预设")?;
-    let actions = add(ACTION, w!("COMBOBOX"), "", COMBO, empty)?;
-    for action in ["设为固定值", "增加", "减少"] {
+    combo_item(
+        properties,
+        tr(locale, "应用亮度预设", "Apply brightness preset"),
+    )?;
+
+    let actions = add(ACTION, w!("COMBOBOX"), "", COMBO)?;
+    for action in [
+        tr(locale, "设为固定值", "Set fixed value"),
+        tr(locale, "增加", "Increase"),
+        tr(locale, "减少", "Decrease"),
+    ] {
         combo_item(actions, action)?;
     }
-    let display = add(DISPLAY, w!("COMBOBOX"), "", COMBO, empty)?;
+
+    let display = add(DISPLAY, w!("COMBOBOX"), "", COMBO)?;
     for (_, label, _) in &state.devices {
         combo_item(display, label)?;
     }
-    let preset = add(PRESET_TARGET, w!("COMBOBOX"), "", COMBO, empty)?;
+    let preset = add(PRESET_TARGET, w!("COMBOBOX"), "", COMBO)?;
     for choice in &state.presets {
         combo_item(preset, &choice.label)?;
     }
-    add(
-        IDENTITY,
-        w!("EDIT"),
-        "",
-        WS_TABSTOP | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
-        empty,
-    )?;
+
+    let identity = add(IDENTITY, w!("STATIC"), "", STATIC_ELLIPSIS)?;
+    SendMessageW(
+        identity,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+
     let value = add(
         VALUE,
         w!("EDIT"),
         "",
-        WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_NUMBER | ES_AUTOHSCROLL) as u32),
-        empty,
+        WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL) as u32),
     )?;
     SendMessageW(value, EM_SETLIMITTEXT, WPARAM(5), LPARAM(0));
-    add(
+
+    let value_hint = add(
         VALUE_HINT,
         w!("STATIC"),
-        "以显示器报告的范围为准",
-        STATIC_LITERAL,
-        empty,
+        tr(
+            locale,
+            "以显示器报告的范围为准",
+            "Bounded by monitor's reported range",
+        ),
+        STATIC_STATUS,
     )?;
-    let capture = add(
-        CAPTURE,
-        w!("BUTTON"),
-        "",
-        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-        empty,
-    )?;
+    SendMessageW(
+        value_hint,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+
+    let capture = add(CAPTURE, w!("BUTTON"), "", WS_TABSTOP)?;
     if !SetWindowSubclass(capture, Some(capture_focus), 1, hwnd.0 as usize).as_bool() {
-        return Err("无法初始化快捷键录入".into());
+        return Err(t(
+            "无法初始化快捷键录入",
+            "Failed to initialize shortcut recorder.",
+        )
+        .into());
     }
-    add(STATUS, w!("STATIC"), "", STATIC_LITERAL, empty)?;
-    add(NEW, w!("BUTTON"), "新建热键", WS_TABSTOP, empty)?;
-    for (id, caption) in [(IDOK.0, "保存"), (IDCANCEL.0, "关闭")] {
-        add(id, w!("BUTTON"), caption, WS_TABSTOP, empty)?;
-    }
+
+    let cap_hint = add(CAP_HINT, w!("STATIC"), "", STATIC_ELLIPSIS)?;
+    SendMessageW(
+        cap_hint,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+
+    let status_lbl = add(STATUS, w!("STATIC"), "", STATIC_STATUS)?;
+    SendMessageW(
+        status_lbl,
+        WM_SETFONT,
+        WPARAM(state.hint_font.get().0 as usize),
+        LPARAM(0),
+    );
+    add(
+        IDOK.0,
+        w!("BUTTON"),
+        tr(locale, "保存", "Save"),
+        WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+    )?;
+    add(
+        IDCANCEL.0,
+        w!("BUTTON"),
+        tr(locale, "关闭", "Close"),
+        WS_TABSTOP,
+    )?;
+
     layout(hwnd, state);
     let first = usize::from(!state.bindings.borrow().is_empty());
     load_bindings(hwnd, state, first)
@@ -559,6 +843,7 @@ fn binding_value(adjustment: VcpAdjustment) -> (usize, u32) {
 }
 
 unsafe fn load_bindings(hwnd: HWND, state: &Editor, index: usize) -> Result<(), String> {
+    let locale = i18n::current();
     let entries = {
         let bindings = state.bindings.borrow();
         bindings
@@ -566,7 +851,10 @@ unsafe fn load_bindings(hwnd: HWND, state: &Editor, index: usize) -> Result<(), 
             .map(|binding| match binding {
                 Binding::Vcp(binding) => {
                     let (mode, value) = binding_value(binding.adjustment);
-                    let action = ["设为", "增加", "减少"][mode];
+                    let action = match locale {
+                        Locale::Zh => ["设为", "增加", "减少"][mode],
+                        Locale::En => ["Set", "+", "-"][mode],
+                    };
                     let bare = strip_hdr_prefix(&binding.device_id);
                     let display = state
                         .devices
@@ -575,7 +863,7 @@ unsafe fn load_bindings(hwnd: HWND, state: &Editor, index: usize) -> Result<(), 
                             id.eq_ignore_ascii_case(&binding.device_id)
                                 || id.eq_ignore_ascii_case(bare)
                         })
-                        .map_or("显示器", |(_, label, _)| label);
+                        .map_or(tr(locale, "显示器", "Display"), |(_, label, _)| label);
                     let unit = if binding.property == VcpProperty::SdrWhiteLevel {
                         " nit"
                     } else {
@@ -584,7 +872,7 @@ unsafe fn load_bindings(hwnd: HWND, state: &Editor, index: usize) -> Result<(), 
                     format!(
                         "{} · {} {action} {value}{unit} · {display}",
                         binding.key.label(),
-                        binding.property.label()
+                        property_label(binding.property, locale)
                     )
                 }
                 Binding::Preset(binding) => {
@@ -592,14 +880,18 @@ unsafe fn load_bindings(hwnd: HWND, state: &Editor, index: usize) -> Result<(), 
                         .map_or(binding.preset_id.as_str(), |index| {
                             state.presets[index].label.as_str()
                         });
-                    format!("{} · 预设 · {label}", binding.key.label())
+                    format!(
+                        "{} · {} · {label}",
+                        binding.key.label(),
+                        tr(locale, "预设", "Preset")
+                    )
                 }
             })
             .collect::<Vec<_>>()
     };
     let combo = control(hwnd, BINDINGS);
     SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    combo_item(combo, "新热键")?;
+    combo_item(combo, tr(locale, "新热键", "New hotkey"))?;
     for entry in entries {
         combo_item(combo, &entry)?;
     }
@@ -609,6 +901,7 @@ unsafe fn load_bindings(hwnd: HWND, state: &Editor, index: usize) -> Result<(), 
 }
 
 unsafe fn load_selection(hwnd: HWND, state: &Editor, index: usize) {
+    let _batch = WindowRedrawBatch::new(hwnd);
     let binding = index
         .checked_sub(1)
         .and_then(|index| state.bindings.borrow().get(index).cloned());
@@ -670,19 +963,59 @@ unsafe fn selected_preset(hwnd: HWND, state: &Editor) -> Option<&PresetChoice> {
 }
 
 unsafe fn update_value_labels(hwnd: HWND) {
+    let locale = i18n::current();
+    let preset_mode = is_preset_mode(hwnd);
+    set_text(
+        control(hwnd, TARGET_LABEL),
+        if preset_mode {
+            tr(locale, "目标预设", "Preset")
+        } else {
+            tr(locale, "目标屏幕", "Display")
+        },
+    );
     let property = selected(hwnd, PROPERTY).and_then(|index| PROPERTIES.get(index).copied());
     if property == Some(VcpProperty::SdrWhiteLevel) {
-        set_text(control(hwnd, VALUE_LABEL), "白级 (nit)");
+        set_text(
+            control(hwnd, VALUE_LABEL),
+            tr(locale, "白级 (nit)", "White level"),
+        );
         let hint = if selected(hwnd, ACTION) == Some(0) {
-            "80–480 nit，步长 4"
+            tr(locale, "80–480 nit，步长 4", "80–480 nit, step 4")
         } else {
-            "4–400 nit，步长 4"
+            tr(locale, "4–400 nit，步长 4", "4–400 nit, step 4")
         };
         set_text(control(hwnd, VALUE_HINT), hint);
     } else {
-        set_text(control(hwnd, VALUE_LABEL), "原始值");
-        set_text(control(hwnd, VALUE_HINT), "以显示器报告的范围为准");
+        set_text(control(hwnd, VALUE_LABEL), tr(locale, "参数值", "Value"));
+        set_text(
+            control(hwnd, VALUE_HINT),
+            tr(
+                locale,
+                "以显示器报告的范围为准",
+                "Bounded by monitor's reported range",
+            ),
+        );
     }
+    let cap_hint = if preset_mode {
+        tr(
+            locale,
+            "按下快捷键时立即应用所选亮度预设；支持键盘组合键或 F1–F24。",
+            "Applies the chosen brightness preset immediately; use a key combo or F1–F24.",
+        )
+    } else if property == Some(VcpProperty::SdrWhiteLevel) {
+        tr(
+            locale,
+            "适用于开启 HDR 的内置或外接屏幕；支持键盘组合键或 F1–F24。",
+            "Applies to built-in or external displays in HDR; use a key combo or F1–F24.",
+        )
+    } else {
+        tr(
+            locale,
+            "仅支持已连接的外接显示器（DDC/CI）；支持键盘组合键或 F1–F24。",
+            "External DDC/CI monitors only; use a key combo or F1–F24.",
+        )
+    };
+    set_text(control(hwnd, CAP_HINT), cap_hint);
 }
 
 unsafe fn update_mode(hwnd: HWND, state: &Editor) {
@@ -702,13 +1035,26 @@ unsafe fn update_mode(hwnd: HWND, state: &Editor) {
 }
 
 unsafe fn update_target(hwnd: HWND, state: &Editor) {
+    let locale = i18n::current();
     if is_preset_mode(hwnd) {
         match selected_preset(hwnd, state) {
-            Some(choice) if choice.unavailable.is_some() => {
-                status(hwnd, "此预设不可用。请选择已启用的预设，或删除此热键。")
-            }
+            Some(choice) if choice.unavailable.is_some() => status(
+                hwnd,
+                tr(
+                    locale,
+                    "此预设不可用。请选择已启用的预设，或删除此热键。",
+                    "This preset is unavailable. Pick an enabled preset or delete this hotkey.",
+                ),
+            ),
             Some(_) => status(hwnd, ""),
-            None => status(hwnd, "请先在亮度预设中创建并启用预设。"),
+            None => status(
+                hwnd,
+                tr(
+                    locale,
+                    "请先在亮度预设中创建并启用预设。",
+                    "Create and enable a brightness preset first.",
+                ),
+            ),
         }
     } else {
         let property = selected(hwnd, PROPERTY).and_then(|index| PROPERTIES.get(index).copied());
@@ -718,11 +1064,19 @@ unsafe fn update_target(hwnd: HWND, state: &Editor) {
         status(
             hwnd,
             if state.devices.is_empty() {
-                "连接显示器后可使用高级显示热键。"
+                tr(
+                    locale,
+                    "连接显示器后可使用显示器属性热键。",
+                    "Connect a display to configure property hotkeys.",
+                )
             } else if property != Some(VcpProperty::SdrWhiteLevel)
                 && selected_device.is_some_and(|(_, _, internal)| *internal)
             {
-                "对比度和音量热键仅支持外接显示器，请改选外接屏或切换为 SDR 白级。"
+                tr(
+                    locale,
+                    "对比度和音量热键仅支持外接显示器，请改选外接屏或切换为 SDR 白级。",
+                    "Contrast and volume hotkeys require an external monitor, or switch to SDR white level.",
+                )
             } else {
                 ""
             },
@@ -742,7 +1096,7 @@ unsafe fn update_enabled(hwnd: HWND, state: &Editor) {
         can_choose_display
     };
     let can_remove = ready && selected(hwnd, BINDINGS).is_some_and(|index| index > 0);
-    for id in [DISPLAY, IDENTITY, ACTION, VALUE] {
+    for id in [DISPLAY, ACTION, VALUE] {
         let _ = EnableWindow(control(hwnd, id), can_choose_display);
     }
     let _ = EnableWindow(control(hwnd, PRESET_TARGET), can_choose_preset);
@@ -756,13 +1110,29 @@ unsafe fn update_enabled(hwnd: HWND, state: &Editor) {
 }
 
 unsafe fn set_capture(hwnd: HWND, state: &Editor, active: bool) {
+    let locale = i18n::current();
     state.capturing.set(active);
     let caption = if active {
-        "按下组合键 · Esc 取消".into()
+        tr(
+            locale,
+            "按下组合键…（Esc 取消）",
+            "Press key combination… (Esc to cancel)",
+        )
+        .into()
     } else {
         state.key.get().map_or_else(
-            || "录入组合键或 F1–F24".into(),
-            |key| format!("{} · 更改", key.label()),
+            || {
+                tr(
+                    locale,
+                    "点击录入组合键或 F1–F24",
+                    "Click to record shortcut or F1–F24",
+                )
+                .into()
+            },
+            |key| match locale {
+                Locale::Zh => format!("{} · 点击更改", key.label()),
+                Locale::En => format!("{} · Click to change", key.label()),
+            },
         )
     };
     let button = control(hwnd, CAPTURE);
@@ -772,12 +1142,24 @@ unsafe fn set_capture(hwnd: HWND, state: &Editor, active: bool) {
 
 unsafe fn record(hwnd: HWND, state: &Editor, key: Hotkey) {
     if key.is_mouse() || key.validate().is_err() {
-        status(hwnd, "请输入键盘组合键或 F1–F24。");
+        status(
+            hwnd,
+            t(
+                "请输入键盘组合键或 F1–F24。",
+                "Press a keyboard combination or F1–F24.",
+            ),
+        );
         return;
     }
     state.key.set(Some(key));
     set_capture(hwnd, state, false);
-    status(hwnd, "已录入快捷键。点击保存后生效。");
+    status(
+        hwnd,
+        t(
+            "已录入快捷键，点击“保存”后生效。",
+            "Shortcut recorded. Click Save to apply.",
+        ),
+    );
 }
 
 /// Give a focused recorder priority over hotkeys already registered by the app.
@@ -810,7 +1192,10 @@ unsafe extern "system" fn capture_focus(
             state.key_up.set(None);
             if state.capturing.get() {
                 set_capture(dialog, &state, false);
-                status(dialog, "已取消本次录入。");
+                status(
+                    dialog,
+                    t("已取消本次录入。", "Shortcut recording cancelled."),
+                );
             }
         }
     }
@@ -836,7 +1221,7 @@ pub(crate) unsafe fn handle_key_message(hwnd: HWND, msg: &MSG) -> bool {
             state.key_up.set(Some(key));
             if key == u32::from(VK_ESCAPE.0) {
                 set_capture(hwnd, &state, false);
-                status(hwnd, "已取消本次录入。");
+                status(hwnd, t("已取消本次录入。", "Shortcut recording cancelled."));
             } else if msg.lParam.0 & (1 << 30) == 0
                 && !matches!(key, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5)
             {
@@ -866,11 +1251,21 @@ pub(crate) unsafe fn handle_key_message(hwnd: HWND, msg: &MSG) -> bool {
 }
 
 unsafe fn read_binding(hwnd: HWND, state: &Editor) -> Result<Binding, String> {
-    let key = state.key.get().ok_or("请先录入快捷键。")?;
+    let locale = i18n::current();
+    let key = state
+        .key
+        .get()
+        .ok_or_else(|| tr(locale, "请先录入快捷键。", "Record a shortcut first."))?;
     if is_preset_mode(hwnd) {
         let preset = selected_preset(hwnd, state)
             .filter(|choice| choice.unavailable.is_none())
-            .ok_or("请选择已启用且包含亮度目标的预设。")?;
+            .ok_or_else(|| {
+                tr(
+                    locale,
+                    "请选择已启用且包含亮度目标的预设。",
+                    "Select an enabled preset with a valid target.",
+                )
+            })?;
         return Ok(Binding::Preset(PresetHotkey {
             key,
             preset_id: preset.id.clone(),
@@ -878,51 +1273,87 @@ unsafe fn read_binding(hwnd: HWND, state: &Editor) -> Result<Binding, String> {
     }
     let device = selected(hwnd, DISPLAY)
         .and_then(|index| state.devices.get(index))
-        .ok_or("请选择目标显示器。")?;
+        .ok_or_else(|| tr(locale, "请选择目标显示器。", "Select a target display."))?;
     let property = selected(hwnd, PROPERTY)
         .and_then(|index| PROPERTIES.get(index))
         .copied()
-        .ok_or("请选择显示属性。")?;
+        .ok_or_else(|| tr(locale, "请选择显示属性。", "Select a display property."))?;
     if property != VcpProperty::SdrWhiteLevel && device.2 {
-        return Err("对比度和音量热键仅支持外接显示器。".into());
+        return Err(tr(
+            locale,
+            "对比度和音量热键仅支持外接显示器。",
+            "Contrast and volume hotkeys require an external monitor.",
+        )
+        .into());
     }
     let value = text(control(hwnd, VALUE))
         .trim()
         .parse::<i32>()
-        .map_err(|_| "请输入有效值。")?;
+        .map_err(|_| tr(locale, "请输入有效值。", "Enter a valid number."))?;
     let adjustment = match selected(hwnd, ACTION) {
         Some(0) if property == VcpProperty::SdrWhiteLevel => {
             if !(80..=480).contains(&value) || value % 4 != 0 {
-                return Err("SDR 白级固定值须为 80–480 nit，步长为 4。".into());
+                return Err(tr(
+                    locale,
+                    "SDR 白级固定值须为 80–480 nit，步长为 4。",
+                    "SDR white level must be 80–480 nit in 4-nit steps.",
+                )
+                .into());
             }
             VcpAdjustment::SetRaw(value as u32)
         }
-        Some(0) => VcpAdjustment::SetRaw(u32::try_from(value).map_err(|_| "原始值须为 0–65535。")?),
+        Some(0) => VcpAdjustment::SetRaw(u32::try_from(value).map_err(|_| {
+            tr(
+                locale,
+                "参数值须为 0–65535。",
+                "Value must be between 0 and 65535.",
+            )
+        })?),
         Some(1) if property == VcpProperty::SdrWhiteLevel => {
             if !(4..=400).contains(&value) || value % 4 != 0 {
-                return Err("SDR 白级偏移须为 4–400 nit，步长为 4。".into());
+                return Err(tr(
+                    locale,
+                    "SDR 白级偏移须为 4–400 nit，步长为 4。",
+                    "SDR white level offset must be 4–400 nit in 4-nit steps.",
+                )
+                .into());
             }
             VcpAdjustment::OffsetRaw(value)
         }
         Some(2) if property == VcpProperty::SdrWhiteLevel => {
             if !(4..=400).contains(&value) || value % 4 != 0 {
-                return Err("SDR 白级偏移须为 4–400 nit，步长为 4。".into());
+                return Err(tr(
+                    locale,
+                    "SDR 白级偏移须为 4–400 nit，步长为 4。",
+                    "SDR white level offset must be 4–400 nit in 4-nit steps.",
+                )
+                .into());
             }
             VcpAdjustment::OffsetRaw(-value)
         }
         Some(1) => {
             if !(1..=65535).contains(&value) {
-                return Err("偏移值须为 1–65535。".into());
+                return Err(tr(
+                    locale,
+                    "偏移值须为 1–65535。",
+                    "Offset must be between 1 and 65535.",
+                )
+                .into());
             }
             VcpAdjustment::OffsetRaw(value)
         }
         Some(2) => {
             if !(1..=65535).contains(&value) {
-                return Err("偏移值须为 1–65535。".into());
+                return Err(tr(
+                    locale,
+                    "偏移值须为 1–65535。",
+                    "Offset must be between 1 and 65535.",
+                )
+                .into());
             }
             VcpAdjustment::OffsetRaw(-value)
         }
-        _ => return Err("请选择调节方式。".into()),
+        _ => return Err(tr(locale, "请选择调节方式。", "Select an adjustment mode.").into()),
     };
     let bare = strip_hdr_prefix(&device.0);
     let device_id = if property == VcpProperty::SdrWhiteLevel {
@@ -939,6 +1370,7 @@ unsafe fn read_binding(hwnd: HWND, state: &Editor) -> Result<Binding, String> {
 }
 
 unsafe fn submit(hwnd: HWND, state: &Editor, remove: bool) {
+    let locale = i18n::current();
     let Some(selected) = selected(hwnd, BINDINGS) else {
         return;
     };
@@ -951,7 +1383,10 @@ unsafe fn submit(hwnd: HWND, state: &Editor, remove: bool) {
             return;
         };
         bindings.remove(index);
-        (selected.min(bindings.len()), "已删除热键。")
+        (
+            selected.min(bindings.len()),
+            tr(locale, "已删除热键。", "Hotkey deleted."),
+        )
     } else {
         let binding = match read_binding(hwnd, state) {
             Ok(binding) => binding,
@@ -965,10 +1400,10 @@ unsafe fn submit(hwnd: HWND, state: &Editor, remove: bool) {
             .and_then(|index| bindings.get_mut(index))
         {
             *current = binding;
-            (selected, "已保存热键。")
+            (selected, tr(locale, "已保存热键。", "Hotkey saved."))
         } else {
             bindings.push(binding);
-            (bindings.len(), "已添加热键。")
+            (bindings.len(), tr(locale, "已添加热键。", "Hotkey added."))
         }
     };
     if *state.bindings.borrow() == bindings {
@@ -989,7 +1424,7 @@ unsafe fn submit(hwnd: HWND, state: &Editor, remove: bool) {
         message,
     }));
     update_enabled(hwnd, state);
-    status(hwnd, "正在保存…");
+    status(hwnd, tr(locale, "正在保存…", "Saving…"));
     if let Err(error) = app::submit_vcp_hotkeys(hwnd, vcp, preset) {
         saved(hwnd, Err(&error));
     }
@@ -1002,17 +1437,28 @@ pub(crate) unsafe fn saved(hwnd: HWND, result: Result<(), &str>) {
     let Some(pending) = state.pending.take() else {
         return;
     };
+    let locale = i18n::current();
     match result {
         Ok(()) => {
             state.bindings.replace(pending.bindings);
             match load_bindings(hwnd, &state, pending.selected) {
                 Ok(()) => status(hwnd, pending.message),
-                Err(error) => status(hwnd, &format!("设置已保存。{error}，请重开窗口。")),
+                Err(error) => {
+                    let msg = match locale {
+                        Locale::Zh => format!("设置已保存。{error}，请重开窗口。"),
+                        Locale::En => format!("Settings saved. {error}; reopen the dialog."),
+                    };
+                    status(hwnd, &msg);
+                }
             }
         }
         Err(error) => {
             update_enabled(hwnd, &state);
-            status(hwnd, &format!("保存失败，内容已保留。{error}"));
+            let msg = match locale {
+                Locale::Zh => format!("保存失败，内容已保留。{error}"),
+                Locale::En => format!("Save failed; edits kept. {error}"),
+            };
+            status(hwnd, &msg);
         }
     }
     if state.modal.get()
@@ -1047,46 +1493,6 @@ unsafe fn close(hwnd: HWND, state: &Editor) {
     }
 }
 
-unsafe fn paint_capture(state: &Editor, item: &DRAWITEMSTRUCT) {
-    let active = state.capturing.get();
-    let colors = state.palette;
-    let dc = item.hDC;
-    let saved = SaveDC(dc);
-    SetDCBrushColor(
-        dc,
-        if item.itemState.0 & ODS_SELECTED.0 != 0 {
-            colors.pressed
-        } else {
-            colors.surface
-        },
-    );
-    FillRect(dc, &item.rcItem, HBRUSH(GetStockObject(DC_BRUSH).0));
-    let mut frame = item.rcItem;
-    SetDCBrushColor(dc, if active { colors.accent } else { colors.border });
-    FrameRect(dc, &frame, HBRUSH(GetStockObject(DC_BRUSH).0));
-    if active {
-        let _ = InflateRect(&mut frame, -1, -1);
-        FrameRect(dc, &frame, HBRUSH(GetStockObject(DC_BRUSH).0));
-    }
-    label(
-        dc,
-        item.rcItem,
-        &text(item.hwndItem),
-        state.font.get(),
-        if item.itemState.0 & ODS_DISABLED.0 != 0 {
-            colors.disabled
-        } else {
-            colors.ink
-        },
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-    if !active && item.itemState.0 & ODS_FOCUS.0 != 0 {
-        let _ = InflateRect(&mut frame, -3, -3);
-        let _ = DrawFocusRect(dc, &frame);
-    }
-    let _ = RestoreDC(dc, saved);
-}
-
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
@@ -1111,52 +1517,74 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = state.dpi.get();
+                let (min_w, min_h) = window_outer_size(
+                    scale_px(MIN_CLIENT_W, dpi),
+                    scale_px(MIN_CLIENT_H, dpi),
+                    STYLE,
+                    EX_STYLE,
+                    dpi,
+                );
+                info.ptMinTrackSize = POINT { x: min_w, y: min_h };
+            }
+            return LRESULT(0);
+        }
+        WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
+            layout(hwnd, &state);
+            return LRESULT(0);
+        }
+        DM_GETDEFID => return LRESULT(((DC_HASDEFID << 16) | IDOK.0 as usize) as isize),
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 & 0xffff) as u32).max(96);
             state.dpi.set(new_dpi);
-            let new_font = font((15i64 * i64::from(new_dpi) / 96) as i32, 400);
-            let old_font = state.font.replace(new_font);
-            for id in [
-                BINDINGS_LABEL,
-                ACTION_LABEL,
-                TARGET_LABEL,
-                VALUE_LABEL,
-                KEY_LABEL,
-                BINDINGS,
-                REMOVE,
-                PROPERTY,
-                ACTION,
-                DISPLAY,
-                PRESET_TARGET,
-                IDENTITY,
-                VALUE,
-                VALUE_HINT,
-                CAPTURE,
-                STATUS,
-                NEW,
-                IDOK.0,
-                IDCANCEL.0,
-            ] {
+            let old_font = state.font.replace(font(scale_px(14, new_dpi), 400));
+            let old_title = state.title_font.replace(font(scale_px(20, new_dpi), 600));
+            let old_sec = state.section_font.replace(font(scale_px(14, new_dpi), 600));
+            let old_hint = state.hint_font.replace(font(scale_px(12, new_dpi), 400));
+            for id in ALL_CONTROLS {
                 let h = control(hwnd, id);
                 if !h.0.is_null() {
-                    SendMessageW(h, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(0));
+                    let handle = match id {
+                        LBL_TITLE => state.title_font.get(),
+                        LBL_SUBTITLE | IDENTITY | VALUE_HINT | CAP_HINT | STATUS => {
+                            state.hint_font.get()
+                        }
+                        _ => state.font.get(),
+                    };
+                    SendMessageW(h, WM_SETFONT, WPARAM(handle.0 as usize), LPARAM(0));
                 }
             }
-            let _ = DeleteObject(old_font);
+            for h in [old_font, old_title, old_sec, old_hint] {
+                let _ = DeleteObject(h);
+            }
             if lparam.0 != 0 {
-                let suggested = *(lparam.0 as *const RECT);
+                let bounds = &*(lparam.0 as *const RECT);
+                let mut left = bounds.left;
+                let mut top = bounds.top;
+                let mut width = bounds.right - bounds.left;
+                let mut height = bounds.bottom - bounds.top;
+                if let Ok(work) = window_work_area(hwnd) {
+                    let max_w = (work.right - work.left).max(1);
+                    let max_h = (work.bottom - work.top).max(1);
+                    width = width.min(max_w);
+                    height = height.min(max_h);
+                    left = left.clamp(work.left, work.right - width);
+                    top = top.clamp(work.top, work.bottom - height);
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    left,
+                    top,
+                    width,
+                    height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             layout(hwnd, &state);
-            let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -1171,7 +1599,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         load_selection(hwnd, &state, index);
                     }
                 }
-                (PROPERTY, CBN_SELCHANGE) => update_mode(hwnd, &state),
+                (PROPERTY, CBN_SELCHANGE) => {
+                    let _batch = WindowRedrawBatch::new(hwnd);
+                    update_mode(hwnd, &state);
+                }
                 (ACTION, CBN_SELCHANGE) => update_value_labels(hwnd),
                 (DISPLAY | PRESET_TARGET, CBN_SELCHANGE) => update_target(hwnd, &state),
                 (CAPTURE, BN_CLICKED) => {
@@ -1189,33 +1620,106 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     }
                 }
                 (REMOVE, BN_CLICKED) => submit(hwnd, &state, true),
-                (id, BN_CLICKED) if id == IDOK.0 => submit(hwnd, &state, false),
-                (id, BN_CLICKED) if id == IDCANCEL.0 => close(hwnd, &state),
+                (id, event) if id == IDOK.0 && (event == 0 || event == BN_CLICKED) => {
+                    submit(hwnd, &state, false)
+                }
+                (id, event) if id == IDCANCEL.0 && (event == 0 || event == BN_CLICKED) => {
+                    close(hwnd, &state)
+                }
                 _ => {}
             }
         }
-        WM_DRAWITEM if wparam.0 == CAPTURE as usize => {
-            paint_capture(&state, &*(lparam.0 as *const DRAWITEMSTRUCT));
-            return LRESULT(1);
+        WM_NOTIFY => {
+            if let Some(header) = (lparam.0 as *const NMHDR)
+                .as_ref()
+                .filter(|header| header.code == NM_CUSTOMDRAW)
+            {
+                let draw = &*(lparam.0 as *const NMCUSTOMDRAW);
+                let id = GetDlgCtrlID(header.hwndFrom);
+                let footer_backdrop = editor_ui::footer_bg(state.palette);
+                let style = match id {
+                    x if x == IDOK.0 => Some((ButtonKind::Primary, false, footer_backdrop)),
+                    x if x == IDCANCEL.0 => Some((ButtonKind::Secondary, false, footer_backdrop)),
+                    NEW => Some((ButtonKind::Secondary, true, state.palette.surface)),
+                    REMOVE => Some((ButtonKind::Danger, true, state.palette.surface)),
+                    CAPTURE => Some((
+                        if state.capturing.get() {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        },
+                        true,
+                        state.palette.surface,
+                    )),
+                    _ => None,
+                };
+                if let Some((kind, on_card, backdrop)) = style {
+                    return editor_ui::custom_draw_button_with_backdrop(
+                        draw,
+                        state.palette,
+                        state.dpi.get(),
+                        state.font.get(),
+                        kind,
+                        on_card,
+                        backdrop,
+                    );
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_PAINT => {
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let (cards, headers, footer_y) = card_geometry(client, state.dpi.get());
+            editor_ui::paint_surface_ex(
+                hwnd,
+                state.palette,
+                state.dpi.get(),
+                &cards,
+                &headers,
+                state.section_font.get(),
+                Some(footer_y),
+            );
         }
         WM_CLOSE => close(hwnd, &state),
         WM_DESTROY => state.closing.set(true),
-        WM_ERASEBKGND => {
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            FillRect(HDC(wparam.0 as *mut _), &client, state.background);
-            return LRESULT(1);
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_CTLCOLOREDIT => {
             let dc = HDC(wparam.0 as *mut _);
-            let id = GetDlgCtrlID(HWND(lparam.0 as *mut _));
-            let (background, brush) = if msg == WM_CTLCOLORSTATIC && id != IDENTITY {
+            SetTextColor(dc, state.palette.ink);
+            SetBkColor(dc, editor_ui::edit_bg(state.palette));
+            return LRESULT(state.control_brush.0 as isize);
+        }
+        WM_CTLCOLORLISTBOX => {
+            let dc = HDC(wparam.0 as *mut _);
+            SetTextColor(dc, state.palette.ink);
+            SetBkColor(dc, state.palette.surface);
+            return LRESULT(state.surface.0 as isize);
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = HDC(wparam.0 as *mut _);
+            let child = HWND(lparam.0 as *mut _);
+            let id = GetDlgCtrlID(child);
+            let is_disabled_edit = id == VALUE && !IsWindowEnabled(child).as_bool();
+            let muted = matches!(id, LBL_SUBTITLE | IDENTITY | VALUE_HINT | CAP_HINT | STATUS);
+            SetTextColor(
+                dc,
+                if is_disabled_edit {
+                    state.palette.disabled
+                } else if muted {
+                    state.palette.secondary
+                } else {
+                    state.palette.ink
+                },
+            );
+            let (color, brush) = if id == STATUS {
+                (editor_ui::footer_bg(state.palette), state.footer_brush)
+            } else if matches!(id, LBL_TITLE | LBL_SUBTITLE) {
                 (state.palette.bg, state.background)
             } else {
                 (state.palette.surface, state.surface)
             };
-            SetTextColor(dc, state.palette.ink);
-            SetBkColor(dc, background);
+            SetBkColor(dc, color);
             return LRESULT(brush.0 as isize);
         }
         _ => return DefWindowProcW(hwnd, msg, wparam, lparam),

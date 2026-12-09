@@ -1,16 +1,21 @@
 //! A quiet, themed About window. No alert/message-box sound is invoked.
-use crate::{editor_ui, theme::Palette, win::*};
+use crate::{
+    antialias::FluentIcon,
+    editor_ui::{self, ButtonKind, SectionHeader},
+    theme::Palette,
+    win::*,
+};
 use sog::i18n::{self, tr, Locale};
-use std::{cell::Cell, mem::size_of};
+use std::cell::Cell;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         UI::{
-            Controls::SetWindowTheme,
+            Controls::{SetWindowTheme, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW},
+            Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
     },
@@ -35,7 +40,7 @@ const TITLE_ID: i32 = 10;
 const AUTHOR_ID: i32 = 12;
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_COMPOSITED.0);
+const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_CONTROLPARENT.0);
 
 struct About {
     owner: HWND,
@@ -43,9 +48,11 @@ struct About {
     colors: Palette,
     locale: Locale,
     brush: HBRUSH,
-    border: HBRUSH,
+    surface: HBRUSH,
     title: Cell<HFONT>,
+    section: Cell<HFONT>,
     body: Cell<HFONT>,
+    hint: Cell<HFONT>,
     dpi: Cell<u32>,
     activate: bool,
     modal: Cell<bool>,
@@ -54,9 +61,11 @@ impl Drop for About {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(self.brush);
-            let _ = DeleteObject(self.border);
+            let _ = DeleteObject(self.surface);
             let _ = DeleteObject(self.title.get());
+            let _ = DeleteObject(self.section.get());
             let _ = DeleteObject(self.body.get());
+            let _ = DeleteObject(self.hint.get());
         }
     }
 }
@@ -64,50 +73,68 @@ unsafe fn state(h: HWND) -> Option<&'static About> {
     (GetWindowLongPtrW(h, GWLP_USERDATA) as *const About).as_ref()
 }
 fn scale_px(dpi: u32, v: i32) -> i32 {
-    (i64::from(v) * i64::from(dpi.max(96)) / 96) as i32
+    editor_ui::scale(v, dpi.max(96))
+}
+fn surface_geometry(client: RECT, dpi: u32) -> (RECT, RECT, i32) {
+    let s = |v: i32| scale_px(dpi, v);
+    let pad = s(20);
+    let footer_h = s(58);
+    let footer_y = (client.bottom - footer_h).max(s(140));
+    let card_top = s(74);
+    let card_bottom = (footer_y - s(14)).max(card_top + s(80));
+    let card = rect(
+        pad,
+        card_top,
+        (client.right - pad * 2).max(s(200)),
+        (card_bottom - card_top).max(s(80)),
+    );
+    let header = rect(
+        card.left + s(16),
+        card.top + s(12),
+        (card.right - card.left - s(32)).max(1),
+        s(22),
+    );
+    (card, header, footer_y)
 }
 unsafe fn layout(h: HWND, p: &About) {
     let dpi = p.dpi.get().max(96);
     let s = |v: i32| scale_px(dpi, v);
     let mut client = RECT::default();
     let _ = GetClientRect(h, &mut client);
-    let inner_w = (client.right - s(48)).max(s(200));
-    let body_h = (client.bottom - s(226)).max(s(120));
+    let _redraw = WindowRedrawBatch::new(h);
+    let pad = s(20);
+    let inner_w = (client.right - pad * 2).max(s(200));
+    let (card, header, footer_y) = surface_geometry(client, dpi);
+    let content_x = card.left + s(16);
+    let content_y = header.bottom + s(10);
+    let content_w = (card.right - card.left - s(32)).max(s(120));
+    let content_h = (card.bottom - s(14) - content_y).max(s(80));
     for (id, x, y, w, height) in [
-        (TITLE_ID, s(24), s(20), inner_w, s(32)),
-        (SUMMARY, s(24), s(66), inner_w, body_h),
-        (LICENSE_TEXT, s(24), s(66), inner_w, body_h),
-        (AUTHOR_ID, s(24), client.bottom - s(146), inner_w, s(26)),
+        (TITLE_ID, pad, s(14), inner_w, s(28)),
+        (AUTHOR_ID, pad, s(44), inner_w, s(20)),
+        (SUMMARY, content_x, content_y, content_w, content_h),
+        (LICENSE_TEXT, content_x, content_y, content_w, content_h),
     ] {
         if let Ok(control) = GetDlgItem(h, id) {
-            let _ = MoveWindow(control, x, y, w, height, true);
+            let _ = MoveWindow(control, x, y, w, height, false);
         }
     }
-    let license_w = s(120);
-    let license_left = (client.right - s(24) - license_w).max(s(24));
-    let repo_w = (license_left - s(32)).max(s(120));
-    if let Ok(control) = GetDlgItem(h, OPEN_REPOSITORY) {
-        let _ = MoveWindow(control, s(24), client.bottom - s(114), repo_w, s(44), true);
-    }
-    if let Ok(control) = GetDlgItem(h, TOGGLE_LICENSES) {
-        let _ = MoveWindow(
-            control,
-            license_left,
-            client.bottom - s(114),
-            license_w,
-            s(44),
-            true,
-        );
-    }
-    if let Ok(control) = GetDlgItem(h, IDOK.0) {
-        let _ = MoveWindow(
-            control,
-            client.right - s(120),
-            client.bottom - s(52),
-            s(96),
-            s(36),
-            true,
-        );
+    let btn_h = s(32);
+    let btn_y = footer_y + (client.bottom - footer_y - btn_h) / 2;
+    let gap = s(8);
+    let ok_w = s(84);
+    let license_w = s(96);
+    let ok_x = client.right - pad - ok_w;
+    let license_x = ok_x - gap - license_w;
+    let repo_w = (license_x - pad - gap).max(s(120));
+    for (id, x, y, w, height) in [
+        (OPEN_REPOSITORY, pad, btn_y, repo_w, btn_h),
+        (TOGGLE_LICENSES, license_x, btn_y, license_w, btn_h),
+        (IDOK.0, ok_x, btn_y, ok_w, btn_h),
+    ] {
+        if let Ok(control) = GetDlgItem(h, id) {
+            let _ = MoveWindow(control, x, y, w, height, false);
+        }
     }
 }
 pub unsafe fn show(
@@ -134,14 +161,14 @@ pub unsafe fn show(
         }),
     };
     let (width, height) = fit_window_size(
-        (s(504), s(420)),
-        (s(420), s(340)),
+        (s(520), s(380)),
+        (s(420), s(320)),
         work,
         STYLE,
         EX_STYLE,
         dpi,
     )
-    .unwrap_or_else(|| window_outer_size(s(504), s(420), STYLE, EX_STYLE, dpi));
+    .unwrap_or_else(|| window_outer_size(s(520), s(380), STYLE, EX_STYLE, dpi));
     let mut center_area = work;
     if test_area.is_none() && IsWindowVisible(owner).as_bool() {
         let mut owner_rect = RECT::default();
@@ -177,40 +204,20 @@ pub unsafe fn show(
         colors,
         locale,
         brush: CreateSolidBrush(colors.bg),
-        border: CreateSolidBrush(colors.border),
-        title: Cell::new(font(scale_px(actual_dpi, 18), 600)),
-        body: Cell::new(font(scale_px(actual_dpi, 15), 400)),
+        surface: CreateSolidBrush(colors.surface),
+        title: Cell::new(font(scale_px(actual_dpi, 20), 600)),
+        section: Cell::new(font(scale_px(actual_dpi, 14), 600)),
+        body: Cell::new(font(scale_px(actual_dpi, 14), 400)),
+        hint: Cell::new(font(scale_px(actual_dpi, 12), 400)),
         dpi: Cell::new(actual_dpi),
         activate,
         modal: Cell::new(false),
     });
     SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(about) as isize);
     let p = state(h).ok_or("关于窗口初始化失败")?;
-    let dark = BOOL::from(colors.dark);
-    let _ = DwmSetWindowAttribute(
-        h,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        (&dark as *const BOOL).cast(),
-        size_of::<BOOL>() as u32,
-    );
-    if colors.style == sog::config::InterfaceStyle::Fluent {
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        let border = colors.line;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_BORDER_COLOR,
-            (&border as *const COLORREF).cast(),
-            size_of::<COLORREF>() as u32,
-        );
-    }
+    editor_ui::apply_chrome(h, colors);
     let children = (|| -> Result<HWND, String> {
-        for (id, text, font) in [
+        for (id, text, f) in [
             (
                 TITLE_ID,
                 tr(locale, FIRST_LINE, FIRST_LINE_EN),
@@ -224,7 +231,7 @@ pub unsafe fn show(
             (
                 AUTHOR_ID,
                 tr(locale, "作者：shiranzby", "Author: shiranzby"),
-                p.body.get(),
+                p.hint.get(),
             ),
         ] {
             let control = CreateWindowExW(
@@ -242,7 +249,7 @@ pub unsafe fn show(
                 None,
             )
             .map_err(|e| e.to_string())?;
-            SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+            SendMessageW(control, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(0));
         }
         let notices = THIRD_PARTY_LICENSES
             .replace("\r\n", "\n")
@@ -268,21 +275,24 @@ pub unsafe fn show(
         SendMessageW(
             license_text,
             WM_SETFONT,
-            WPARAM(p.body.get().0 as usize),
+            WPARAM(p.hint.get().0 as usize),
             LPARAM(0),
         );
-        if colors.dark {
-            let _ = SetWindowTheme(license_text, w!("DarkMode_Explorer"), PCWSTR::null());
-        }
+        let theme = if colors.dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        let _ = SetWindowTheme(license_text, theme, PCWSTR::null());
         let lic_label = wide(tr(locale, "第三方许可", "Licenses"));
-        for (id, label) in [
+        for (id, label_w) in [
             (OPEN_REPOSITORY, wide("github.com/shiranzby/ShyDisplay")),
             (TOGGLE_LICENSES, lic_label),
         ] {
             let button = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
-                PCWSTR(label.as_ptr()),
+                PCWSTR(label_w.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 0,
                 0,
@@ -300,7 +310,6 @@ pub unsafe fn show(
                 WPARAM(p.body.get().0 as usize),
                 LPARAM(0),
             );
-            let _ = SetWindowSubclass(button, Some(button_proc), 1, h.0 as usize);
         }
         let ok_label = wide(tr(locale, "确定", "OK"));
         let button = CreateWindowExW(
@@ -324,7 +333,6 @@ pub unsafe fn show(
             WPARAM(p.body.get().0 as usize),
             LPARAM(0),
         );
-        let _ = SetWindowSubclass(button, Some(button_proc), 1, h.0 as usize);
         layout(h, p);
         Ok(button)
     })();
@@ -376,27 +384,30 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
         WM_DPICHANGED => {
             let dpi = ((wparam.0 & 0xffff) as u32).max(96);
             p.dpi.set(dpi);
-            let new_title = font(scale_px(dpi, 18), 600);
-            let new_body = font(scale_px(dpi, 15), 400);
+            let new_title = font(scale_px(dpi, 20), 600);
+            let new_sec = font(scale_px(dpi, 14), 600);
+            let new_body = font(scale_px(dpi, 14), 400);
+            let new_hint = font(scale_px(dpi, 12), 400);
             let old_title = p.title.replace(new_title);
+            let old_sec = p.section.replace(new_sec);
             let old_body = p.body.replace(new_body);
-            if let Ok(control) = GetDlgItem(h, TITLE_ID) {
-                SendMessageW(control, WM_SETFONT, WPARAM(new_title.0 as usize), LPARAM(0));
-            }
-            for id in [
-                SUMMARY,
-                LICENSE_TEXT,
-                AUTHOR_ID,
-                OPEN_REPOSITORY,
-                TOGGLE_LICENSES,
-                IDOK.0,
+            let old_hint = p.hint.replace(new_hint);
+            for (id, f) in [
+                (TITLE_ID, new_title),
+                (AUTHOR_ID, new_hint),
+                (SUMMARY, new_body),
+                (LICENSE_TEXT, new_hint),
+                (OPEN_REPOSITORY, new_body),
+                (TOGGLE_LICENSES, new_body),
+                (IDOK.0, new_body),
             ] {
                 if let Ok(control) = GetDlgItem(h, id) {
-                    SendMessageW(control, WM_SETFONT, WPARAM(new_body.0 as usize), LPARAM(0));
+                    SendMessageW(control, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(0));
                 }
             }
-            let _ = DeleteObject(old_title);
-            let _ = DeleteObject(old_body);
+            for handle in [old_title, old_sec, old_body, old_hint] {
+                let _ = DeleteObject(handle);
+            }
             if l.0 != 0 {
                 let suggested = *(l.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -419,17 +430,76 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(h, &mut ps);
-            let mut r = RECT::default();
-            let _ = GetClientRect(h, &mut r);
-            FillRect(dc, &r, p.brush);
-            let _ = EndPaint(h, &ps);
+            let mut client = RECT::default();
+            let _ = GetClientRect(h, &mut client);
+            let dpi = p.dpi.get().max(96);
+            let (card, header, footer_y) = surface_geometry(client, dpi);
+            let showing_licenses = GetDlgItem(h, LICENSE_TEXT)
+                .map(|c| IsWindowVisible(c).as_bool())
+                .unwrap_or(false);
+            let card_title = if showing_licenses {
+                tr(p.locale, "第三方开源许可", "Third-Party Licenses")
+            } else {
+                tr(p.locale, "应用简介", "Application Overview")
+            };
+            let headers = [SectionHeader {
+                area: header,
+                title: card_title,
+                icon: Some(FluentIcon::BrandMonitor),
+            }];
+            editor_ui::paint_surface_ex(
+                h,
+                p.colors,
+                dpi,
+                &[card],
+                &headers,
+                p.section.get(),
+                Some(footer_y),
+            );
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
+        WM_NOTIFY => {
+            if l.0 != 0 {
+                let hdr = &*(l.0 as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW {
+                    let draw = &*(l.0 as *const NMCUSTOMDRAW);
+                    let id = hdr.idFrom as i32;
+                    let kind = match id {
+                        x if x == IDOK.0 => Some(ButtonKind::Primary),
+                        OPEN_REPOSITORY | TOGGLE_LICENSES => Some(ButtonKind::Secondary),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        return editor_ui::custom_draw_button_with_backdrop(
+                            draw,
+                            p.colors,
+                            p.dpi.get().max(96),
+                            p.body.get(),
+                            kind,
+                            false,
+                            editor_ui::footer_bg(p.colors),
+                        );
+                    }
+                }
+            }
+            DefWindowProcW(h, m, wparam, l)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let dc = HDC(wparam.0 as *mut _);
-            SetTextColor(dc, p.colors.ink);
+            let id = GetDlgCtrlID(HWND(l.0 as *mut _));
+            if id == SUMMARY || id == LICENSE_TEXT {
+                SetTextColor(dc, p.colors.ink);
+                SetBkColor(dc, p.colors.surface);
+                return LRESULT(p.surface.0 as isize);
+            }
+            SetTextColor(
+                dc,
+                if id == AUTHOR_ID {
+                    p.colors.secondary
+                } else {
+                    p.colors.ink
+                },
+            );
             SetBkColor(dc, p.colors.bg);
             LRESULT(p.brush.0 as isize)
         }
@@ -456,7 +526,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
             ) {
                 let activate = p.activate;
                 let reading = IsWindowVisible(licenses).as_bool();
-                let (hide, show, label, focus) = if reading {
+                let (hide, show, label_txt, focus) = if reading {
                     (
                         licenses,
                         summary,
@@ -473,7 +543,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
                 };
                 let _ = ShowWindow(hide, SW_HIDE);
                 let _ = ShowWindow(show, SW_SHOWNA);
-                set_text(button, label);
+                set_text(button, label_txt);
+                let _ = InvalidateRect(h, None, false);
                 if activate {
                     let _ = SetFocus(focus);
                 }
@@ -496,67 +567,4 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
         }
         _ => DefWindowProcW(h, m, wparam, l),
     }
-}
-unsafe extern "system" fn button_proc(
-    h: HWND,
-    m: u32,
-    wparam: WPARAM,
-    l: LPARAM,
-    id: usize,
-    root: usize,
-) -> LRESULT {
-    if m == WM_NCDESTROY {
-        let _ = RemoveWindowSubclass(h, Some(button_proc), id);
-        return DefSubclassProc(h, m, wparam, l);
-    }
-    if m == WM_PAINT {
-        if let Some(p) = state(HWND(root as *mut _)) {
-            let dpi = p.dpi.get().max(96);
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(h, &mut ps);
-            let mut r = RECT::default();
-            let _ = GetClientRect(h, &mut r);
-            FillRect(dc, &r, p.brush);
-            let radius = 6.0 * dpi as f32 / 96.0;
-            if !crate::antialias::shape(
-                dc,
-                r,
-                radius,
-                Some(p.colors.surface),
-                Some(p.colors.border),
-                false,
-            ) {
-                let _ = FrameRect(dc, &r, p.border);
-            }
-            label(
-                dc,
-                r,
-                &text(h),
-                p.body.get(),
-                p.colors.ink,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            if GetFocus() == h {
-                let inset = scale_px(dpi, 4);
-                let _ = InflateRect(&mut r, -inset, -inset);
-                let _ = DrawFocusRect(dc, &r);
-            }
-            let _ = EndPaint(h, &ps);
-            return LRESULT(0);
-        }
-    }
-    let result = DefSubclassProc(h, m, wparam, l);
-    if matches!(
-        m,
-        WM_SETFOCUS
-            | WM_KILLFOCUS
-            | WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | WM_KEYDOWN
-            | WM_KEYUP
-            | BM_SETSTATE
-    ) {
-        let _ = InvalidateRect(h, None, false);
-    }
-    result
 }
