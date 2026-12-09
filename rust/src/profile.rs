@@ -794,7 +794,10 @@ mod tests {
         assert!(store.journal.load().unwrap().is_none());
 
         backend.sdr[0] = Err("SDR device disconnected".into());
-        let cfg_standard = Config::default();
+        let cfg_standard = Config {
+            hdr_auto_sdr: false,
+            ..Config::default()
+        };
         let outcome = apply(
             &mut backend,
             &store.journal,

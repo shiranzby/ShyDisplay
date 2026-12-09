@@ -69,14 +69,25 @@ pub struct DiagnosticsReport {
     pub warnings: Vec<String>,
 }
 
-const KNOWN_JOURNALS: [(&str, &str); 7] = [
+pub const KNOWN_JOURNALS: [(&str, &str); 9] = [
     ("simulated_dimming", "recovery.json"),
     ("physical_power", "physical-recovery.json"),
     ("vcp_attributes", "vcp-recovery.json"),
-    ("sdr_white_level", "sdr-white-recovery.json"),
-    ("idle_dimming", "idle-brightness-recovery.json"),
-    ("app_profile_brightness", "app-profile-recovery.json"),
-    ("app_profile_sdr", "app-profile-sdr-recovery.json"),
+    ("sdr_white_level", sdr_white::MANUAL_RECOVERY_FILE),
+    ("idle_dimming", crate::idle_restore::RECOVERY_FILE_NAME),
+    (
+        "idle_sdr_white_level",
+        crate::idle_restore::SDR_RECOVERY_FILE_NAME,
+    ),
+    (
+        "app_profile_brightness",
+        crate::profile::PROFILE_RECOVERY_FILE_NAME,
+    ),
+    (
+        "app_profile_sdr",
+        crate::profile::PROFILE_SDR_RECOVERY_FILE_NAME,
+    ),
+    ("gamma_dimming", crate::gamma_dim::GAMMA_RECOVERY_FILE_NAME),
 ];
 
 pub fn inspect_pending_journals(dir: &Path) -> Vec<PendingJournalInfo> {
@@ -131,7 +142,7 @@ pub fn build_from_probe(
     for display in displays {
         let pref = cfg.display_preference_for(&display.id);
         let custom_name = pref.and_then(|p| (!p.name.is_empty()).then(|| p.name.clone()));
-        let sdr_as_main_slider = pref.is_some_and(|p| p.sdr_as_main_slider);
+        let sdr_as_main_slider = cfg.sdr_as_main_slider_for(&display.id);
         let skip_auto_reapply = pref.is_some_and(|p| p.skip_auto_reapply);
         let hide_from_tray = pref.is_some_and(|p| p.hide_from_tray);
 
@@ -618,6 +629,37 @@ mod tests {
         assert!(en.contains("Pending journals: recovery.json"));
         let json = report.to_pretty_json().unwrap();
         assert!(json.contains("\"uu_private_ipc\": \"disabled\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_pending_journals_detects_sdr_and_gamma_recovery_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sog-diag-journals-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = [
+            "app-profile-sdr-white-recovery.json",
+            "idle-sdr-white-recovery.json",
+            "gamma-recovery.json",
+        ];
+        for file in expected {
+            std::fs::write(dir.join(file), b"{\"version\":1}").unwrap();
+        }
+        let journals = inspect_pending_journals(&dir);
+        for file in expected {
+            assert!(
+                journals
+                    .iter()
+                    .any(|entry| entry.file == file && entry.present && entry.bytes == 13),
+                "missing expected journal {file}"
+            );
+        }
+        assert!(journals
+            .iter()
+            .any(|entry| entry.file == "recovery.json" && !entry.present && entry.bytes == 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 use crate::{app, editor_ui, panel, theme::Palette, win::*};
 use sog::{
     brightness::{CalibrationCurve, CalibrationPoint},
-    config::{valid_display_id, Config, DisplayPreference},
+    config::{valid_display_id, Config, DisplayPreference, HdrBrightnessMode},
     engine::BrightnessAccess,
     native::DisplayInfo,
 };
@@ -142,6 +142,7 @@ struct Draft {
     custom_vcp: String,
     skip_auto_reapply: bool,
     sdr_as_main_slider: bool,
+    hdr_brightness_mode: HdrBrightnessMode,
     curve: String,
 }
 
@@ -324,6 +325,7 @@ pub unsafe fn show(
                 .unwrap_or_default();
             let (access_choice, custom_vcp) =
                 AccessChoice::from_access(preference.brightness_access);
+            let effective_hdr_mode = preference.effective_hdr_brightness_mode();
             Draft {
                 name: preference.name,
                 order: preference
@@ -333,7 +335,8 @@ pub unsafe fn show(
                 access_choice,
                 custom_vcp,
                 skip_auto_reapply: preference.skip_auto_reapply,
-                sdr_as_main_slider: preference.sdr_as_main_slider,
+                sdr_as_main_slider: effective_hdr_mode == HdrBrightnessMode::SdrWhiteLevel,
+                hdr_brightness_mode: preference.hdr_brightness_mode,
                 curve: cfg
                     .calibration_for(&row.id)
                     .map_or_else(String::new, |curve| {
@@ -738,6 +741,7 @@ unsafe fn stash(hwnd: HWND, p: &Editor) {
             LPARAM(0),
         )
         .0 == 1,
+        hdr_brightness_mode: previous.hdr_brightness_mode,
         curve: text(control(hwnd, CURVE)),
     };
     p.drafts.borrow_mut()[index] = draft;
@@ -820,6 +824,13 @@ fn edit_from(draft: &Draft) -> Result<DisplayEdit, String> {
             BrightnessAccess::from_vcp_code(code)?
         }
     };
+    let hdr_brightness_mode = if draft.sdr_as_main_slider {
+        HdrBrightnessMode::SdrWhiteLevel
+    } else if draft.hdr_brightness_mode == HdrBrightnessMode::SdrWhiteLevel {
+        HdrBrightnessMode::Auto
+    } else {
+        draft.hdr_brightness_mode
+    };
     let preference = DisplayPreference {
         name: draft.name.trim().into(),
         order: if order.is_empty() {
@@ -831,6 +842,7 @@ fn edit_from(draft: &Draft) -> Result<DisplayEdit, String> {
         brightness_access,
         skip_auto_reapply: draft.skip_auto_reapply,
         sdr_as_main_slider: draft.sdr_as_main_slider,
+        hdr_brightness_mode,
     };
     preference.validate()?;
     Ok(DisplayEdit {

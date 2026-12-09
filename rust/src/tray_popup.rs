@@ -100,7 +100,7 @@ struct Row {
 pub(crate) struct Display {
     pub id: String,
     pub name: String,
-    pub channel: &'static str,
+    pub channel: String,
     pub percent: u32,
 }
 

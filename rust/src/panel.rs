@@ -125,6 +125,7 @@ pub const UDP_ALLOW_LAN: i32 = 2250;
 pub const UDP_KEY: i32 = 2251;
 pub const AUTO_INSTALL_UPDATES: i32 = 2252;
 pub const PANEL_IDLE_RELEASE: i32 = 2253;
+pub const HDR_AUTO_SDR: i32 = 2254;
 pub const BRIGHTNESS_KEYS: [i32; 4] = [2181, 2182, 2183, 2184];
 pub const BRIGHTNESS_KEY_SCOPE: i32 = 2185;
 pub const BRIGHTNESS_SET_PERCENT: i32 = 2186;
@@ -937,6 +938,15 @@ impl Panel {
                 ),
                 group: 13,
                 kind: RowKind::Action(DISPLAY_VCP),
+            },
+            Row {
+                title: l("HDR 自动使用 SDR 白级", "Auto SDR white for HDR"),
+                desc: l(
+                    "检测到屏幕开启 HDR 时自动用 SDR 白级调光",
+                    "Automatically use SDR white level when HDR is active",
+                ),
+                group: 13,
+                kind: RowKind::Toggle(HDR_AUTO_SDR),
             },
             Row {
                 title: l("HDR 中的 SDR 白级", "HDR SDR white level"),
@@ -3247,6 +3257,7 @@ pub unsafe fn sync(hwnd: HWND, cfg: &Config, force: bool) {
         (EXT, cfg.dim_external),
         (INT, cfg.dim_internal),
         (HDR, cfg.hdr_off),
+        (HDR_AUTO_SDR, cfg.hdr_auto_sdr),
         (AUTOSTART, cfg.autostart),
         (PANEL_IDLE_RELEASE, cfg.panel_idle_release),
         (AUTO_CHECK_UPDATES, cfg.auto_check_updates),

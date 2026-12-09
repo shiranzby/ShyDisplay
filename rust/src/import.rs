@@ -1052,6 +1052,12 @@ fn prepare_config(
             }
             if let Some(enabled) = display.sdr_as_main_slider {
                 preference.sdr_as_main_slider = enabled;
+                if !enabled
+                    && preference.hdr_brightness_mode
+                        == crate::config::HdrBrightnessMode::SdrWhiteLevel
+                {
+                    preference.hdr_brightness_mode = crate::config::HdrBrightnessMode::Auto;
+                }
             }
             preference.skip_auto_reapply |= display.skip_auto_reapply;
             config
@@ -1804,6 +1810,7 @@ mod tests {
                 brightness_access: crate::engine::BrightnessAccess::Vcp10,
                 skip_auto_reapply: true,
                 sdr_as_main_slider: false,
+                ..DisplayPreference::default()
             },
         );
         let applied = apply_with_defaults(&dir, &preview, &defaults).unwrap();
@@ -2651,8 +2658,10 @@ mod tests {
         let config: Config = serde_json::from_slice(&updated_config).unwrap();
         assert!(config.automation_interpolation_enabled);
         assert!(!config.automation_rules_enabled);
-        assert!(config.sdr_as_main_slider_for(target_a));
-        assert!(!config.sdr_as_main_slider_for(target_b));
+        assert!(config
+            .display_preference_for(target_a)
+            .is_some_and(|pref| pref.sdr_as_main_slider));
+        assert!(config.display_preference_for(target_b).is_none());
         assert_eq!(config.delay_ms, 91);
         assert_eq!(
             fs::read(root.join("settings.before-twinkle-import.json")).unwrap(),

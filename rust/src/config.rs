@@ -145,6 +145,25 @@ pub(crate) fn display_setting_for<'a, T>(
         .find_map(|(id, value)| (monitor_identity(id).as_ref() == Some(&identity)).then_some(value))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrBrightnessMode {
+    #[default]
+    Auto,
+    SdrWhiteLevel,
+    Hardware,
+}
+
+impl HdrBrightnessMode {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayPreference {
@@ -155,11 +174,23 @@ pub struct DisplayPreference {
     pub skip_auto_reapply: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sdr_as_main_slider: bool,
+    #[serde(default, skip_serializing_if = "HdrBrightnessMode::is_auto")]
+    pub hdr_brightness_mode: HdrBrightnessMode,
     #[serde(skip_serializing_if = "BrightnessAccess::is_standard")]
     pub brightness_access: BrightnessAccess,
 }
 
 impl DisplayPreference {
+    pub fn effective_hdr_brightness_mode(&self) -> HdrBrightnessMode {
+        if !self.hdr_brightness_mode.is_auto() {
+            self.hdr_brightness_mode
+        } else if self.sdr_as_main_slider {
+            HdrBrightnessMode::SdrWhiteLevel
+        } else {
+            HdrBrightnessMode::Auto
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim() != self.name
             || self.name.chars().count() > 64
@@ -731,6 +762,8 @@ pub struct Config {
     pub physical_ddc_off_mode: DdcOffMode,
     pub cursor_mode: CursorMode,
     pub hdr_off: bool,
+    #[serde(default = "default_true")]
+    pub hdr_auto_sdr: bool,
     pub close_action: CloseAction,
     pub autostart: bool,
     pub hotkey: Hotkey,
@@ -793,6 +826,7 @@ impl Default for Config {
             physical_ddc_off_mode: DdcOffMode::PowerOff,
             cursor_mode: CursorMode::Auto,
             hdr_off: false,
+            hdr_auto_sdr: true,
             close_action: CloseAction::Hide,
             autostart: false,
             hotkey: Hotkey::default(),
@@ -839,9 +873,19 @@ impl Config {
             .is_some_and(|preference| preference.skip_auto_reapply)
     }
 
+    pub fn hdr_brightness_mode_for(&self, device_id: &str) -> HdrBrightnessMode {
+        self.display_preference_for(device_id).map_or(
+            HdrBrightnessMode::Auto,
+            DisplayPreference::effective_hdr_brightness_mode,
+        )
+    }
+
     pub fn sdr_as_main_slider_for(&self, device_id: &str) -> bool {
-        self.display_preference_for(device_id)
-            .is_some_and(|preference| preference.sdr_as_main_slider)
+        match self.hdr_brightness_mode_for(device_id) {
+            HdrBrightnessMode::SdrWhiteLevel => true,
+            HdrBrightnessMode::Hardware => false,
+            HdrBrightnessMode::Auto => self.hdr_auto_sdr,
+        }
     }
 
     pub fn brightness_access_for(&self, device_id: &str) -> BrightnessAccess {
@@ -1568,5 +1612,80 @@ mod tests {
             ..vcp_hotkey(0x71)
         }];
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn hdr_auto_sdr_defaults_true_and_resolves_typed_modes_and_legacy_flag() {
+        let path = r"\\?\DISPLAY#OLED01#5&hdr&0&UID100#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let ddc_id = format!("ddc:{path}");
+        let legacy = Config::decode(r#"{"schema_version":1}"#).unwrap();
+        assert!(legacy.hdr_auto_sdr);
+        assert!(legacy.sdr_as_main_slider_for(&ddc_id));
+
+        let mut cfg = Config {
+            hdr_auto_sdr: false,
+            ..Config::default()
+        };
+        assert!(!cfg.sdr_as_main_slider_for(&ddc_id));
+
+        // Legacy per-display sdr_as_main_slider=true still resolves to SdrWhiteLevel.
+        cfg.display_preferences.insert(
+            path.into(),
+            DisplayPreference {
+                sdr_as_main_slider: true,
+                ..DisplayPreference::default()
+            },
+        );
+        assert_eq!(
+            cfg.display_preference_for(&ddc_id)
+                .unwrap()
+                .effective_hdr_brightness_mode(),
+            HdrBrightnessMode::SdrWhiteLevel
+        );
+        assert!(cfg.sdr_as_main_slider_for(&ddc_id));
+        let encoded_legacy =
+            serde_json::to_value(cfg.display_preference_for(&ddc_id).unwrap()).unwrap();
+        assert!(encoded_legacy.get("hdr_brightness_mode").is_none());
+
+        // Explicit Hardware overrides both global hdr_auto_sdr=true and legacy flag.
+        cfg.hdr_auto_sdr = true;
+        cfg.display_preferences.insert(
+            path.into(),
+            DisplayPreference {
+                sdr_as_main_slider: true,
+                hdr_brightness_mode: HdrBrightnessMode::Hardware,
+                ..DisplayPreference::default()
+            },
+        );
+        assert_eq!(
+            cfg.display_preference_for(&ddc_id)
+                .unwrap()
+                .effective_hdr_brightness_mode(),
+            HdrBrightnessMode::Hardware
+        );
+        assert!(!cfg.sdr_as_main_slider_for(&ddc_id));
+
+        // Roundtrip SdrWhiteLevel and Hardware modes cleanly.
+        let roundtrip = Config::decode(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip
+                .display_preference_for(&ddc_id)
+                .unwrap()
+                .hdr_brightness_mode,
+            HdrBrightnessMode::Hardware
+        );
+        assert!(!roundtrip.sdr_as_main_slider_for(&ddc_id));
+
+        cfg.hdr_auto_sdr = false;
+        cfg.display_preferences.insert(
+            path.into(),
+            DisplayPreference {
+                hdr_brightness_mode: HdrBrightnessMode::SdrWhiteLevel,
+                ..DisplayPreference::default()
+            },
+        );
+        let roundtrip = Config::decode(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!roundtrip.hdr_auto_sdr);
+        assert!(roundtrip.sdr_as_main_slider_for(&ddc_id));
     }
 }

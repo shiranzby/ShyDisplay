@@ -416,10 +416,7 @@ mod tests {
                 .ok_or_else(|| "missing display".into())
         }
         fn sdr_level(&mut self, id: &str) -> Result<Option<u32>, String> {
-            self.sdr
-                .get(&id.to_ascii_lowercase())
-                .copied()
-                .ok_or_else(|| "missing SDR display".into())
+            Ok(self.sdr.get(&id.to_ascii_lowercase()).copied().flatten())
         }
         fn read_sdr(&mut self, id: &str) -> Result<u32, String> {
             self.sdr_level(id)?.ok_or_else(|| "HDR is off".into())

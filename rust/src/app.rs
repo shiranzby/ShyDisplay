@@ -939,6 +939,8 @@ struct App {
     profile_recovery_pending: bool,
     profile_retry_after_ms: u64,
     dark_selection: Option<Vec<String>>,
+    dark_hdr_off: bool,
+    hdr_toggle_until_tick: u64,
     cursor_hidden: bool,
     presentation_trace: Vec<serde_json::Value>,
     opts: Options,
@@ -1006,7 +1008,28 @@ struct App {
     ambient_pending: bool,
 }
 
+const HDR_TOGGLE_SETTLE_MS: u64 = 4_000;
+
+fn is_own_hdr_toggle(
+    phase: &str,
+    hdr_off_active: bool,
+    hdr_toggle_until_tick: u64,
+    now: u64,
+) -> bool {
+    now < hdr_toggle_until_tick
+        || (hdr_off_active && matches!(phase, "darkening" | "restoring" | "measuring"))
+}
+
 impl App {
+    fn in_own_hdr_toggle(&self, now: u64) -> bool {
+        is_own_hdr_toggle(
+            self.phase,
+            self.saved.hdr_off || self.dark_hdr_off,
+            self.hdr_toggle_until_tick,
+            now,
+        )
+    }
+
     fn can_read_brightness_snapshot(&self) -> bool {
         self.ready && !self.exiting && self.phase == "light" && self.physical_request.is_none()
     }
@@ -2605,6 +2628,9 @@ impl<B: Backend> Backend for Presented<B> {
     fn write(&mut self, id: &str, kind: Kind, value: u32) -> Result<(), String> {
         self.inner.write(id, kind, value)
     }
+    fn active_hdr_display_paths(&mut self) -> Vec<String> {
+        self.inner.active_hdr_display_paths()
+    }
     fn sdr_level(&mut self, id: &str) -> Result<Option<u32>, String> {
         self.inner.sdr_level(id)
     }
@@ -2613,6 +2639,17 @@ impl<B: Backend> Backend for Presented<B> {
         path: &str,
     ) -> Result<Option<(String, String, Kind, u32)>, String> {
         self.inner.standalone_sdr_level(path)
+    }
+    fn read_sdr(&mut self, id: &str) -> Result<u32, String> {
+        self.inner.read_sdr(id)
+    }
+    fn write_sdr(
+        &mut self,
+        id: &str,
+        raw: u32,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        self.inner.write_sdr(id, raw, current)
     }
     fn apply_sdr(
         &mut self,
@@ -3499,7 +3536,12 @@ fn worker<B: Backend + PhysicalBackend>(
                     if !engine.has_pending_recovery()
                         && generation.load(Ordering::Acquire) == command.generation =>
                 {
-                    brightness_inventory(&mut engine.backend, &command.cfg)
+                    brightness_inventory(&mut engine.backend, &command.cfg).map(|mut snapshot| {
+                        if matches!(command.op, Operation::BrightnessSnapshot(_)) {
+                            snapshot.exclude_manual_sdr(sdr_white::pending_display(&opts.dir));
+                        }
+                        snapshot
+                    })
                 }
                 _ => Err("屏幕正在切换，恢复后可重新打开亮度面板".into()),
             };
@@ -3980,6 +4022,7 @@ unsafe fn sync_brightness_state(panel: HWND) {
     }
 }
 fn display_readings(snapshot: &BrightnessSnapshot, cfg: &Config) -> Vec<p::DisplayReading> {
+    let locale = i18n::resolve(cfg.language);
     snapshot
         .inventory
         .devices
@@ -3987,7 +4030,11 @@ fn display_readings(snapshot: &BrightnessSnapshot, cfg: &Config) -> Vec<p::Displ
         .map(|device| {
             let value = BrightnessValue::from(device);
             let channel = if snapshot.sdr.contains_key(&device.id) {
-                "SDR 白级".into()
+                format!(
+                    "HDR · {} · {} nit",
+                    tr(locale, "SDR 白级", "SDR White"),
+                    sdr_white::raw_to_nits(device.value)
+                )
             } else {
                 let kind_label = if device.kind == Kind::Internal {
                     "WMI".to_string()
@@ -4005,7 +4052,7 @@ fn display_readings(snapshot: &BrightnessSnapshot, cfg: &Config) -> Vec<p::Displ
                     if cfg.show_in_tray(&device.id) {
                         ""
                     } else {
-                        " · 托盘已隐藏"
+                        tr(locale, " · 托盘已隐藏", " · Hidden from tray")
                     }
                 ),
                 device_id: Some(device.id.clone()),
@@ -4016,6 +4063,7 @@ fn display_readings(snapshot: &BrightnessSnapshot, cfg: &Config) -> Vec<p::Displ
 }
 
 fn tray_contents(snapshot: &BrightnessSnapshot, cfg: &Config) -> tray_popup::Contents {
+    let locale = i18n::resolve(cfg.language);
     let displays: Vec<_> = snapshot
         .inventory
         .devices
@@ -4025,11 +4073,11 @@ fn tray_contents(snapshot: &BrightnessSnapshot, cfg: &Config) -> tray_popup::Con
             id: device.id.clone(),
             name: device.name.clone(),
             channel: if snapshot.sdr.contains_key(&device.id) {
-                "SDR 白级"
+                tr(locale, "HDR · SDR 白级", "HDR · SDR White").into()
             } else if device.kind == Kind::Internal {
-                "WMI"
+                "WMI".into()
             } else {
-                "DDC/CI"
+                "DDC/CI".into()
             },
             percent: BrightnessValue::from(device)
                 .percent_with(snapshot.calibration(cfg, &device.id)),
@@ -5403,6 +5451,7 @@ unsafe fn panel_command(wparam: WPARAM, source: HWND) {
             p::EXT => cfg.dim_external = checked(id),
             p::INT => cfg.dim_internal = checked(id),
             p::HDR => cfg.hdr_off = checked(id),
+            p::HDR_AUTO_SDR => cfg.hdr_auto_sdr = checked(id),
             p::AUTOSTART => cfg.autostart = checked(id),
             p::PANEL_IDLE_RELEASE => {
                 cfg.panel_idle_release = checked(id);
@@ -5982,6 +6031,14 @@ unsafe fn request(op: Operation, manual: bool) {
         s.desired = op == Operation::Dark;
         if op == Operation::Dark {
             s.dark_selection = s.saved.selected_displays.clone();
+            s.dark_hdr_off = s.saved.hdr_off;
+        }
+        if matches!(op, Operation::Dark | Operation::Measure) && s.saved.hdr_off
+            || op == Operation::Light && (s.saved.hdr_off || s.dark_hdr_off)
+        {
+            s.hdr_toggle_until_tick = s
+                .hdr_toggle_until_tick
+                .max(now.saturating_add(HDR_TOGGLE_SETTLE_MS));
         }
         s.phase = match op {
             Operation::Dark => "darkening",
@@ -6652,9 +6709,9 @@ unsafe fn try_apply_pending_update() {
             return None;
         }
         let dir = &s.opts.dir;
-        let has_recovery = ["recovery.json", "sdr-recovery.json", "gamma-recovery.json"]
+        let has_recovery = sog::diagnostics::inspect_pending_journals(dir)
             .iter()
-            .any(|name| dir.join(name).exists());
+            .any(|journal| journal.present);
         if has_recovery {
             return None;
         }
@@ -7476,10 +7533,32 @@ fn scheduled_transition(cfg: &Config, interpolated: bool) -> u32 {
     }
 }
 
+fn scheduled_monitor_path(id: &str) -> Option<String> {
+    brightness_monitor_path(id).or_else(|| {
+        let (provider, path) = id.split_once(':')?;
+        (provider.eq_ignore_ascii_case("hdr") && valid_display_id(path)).then(|| path.to_owned())
+    })
+}
+
 fn simulated_brightness_scope(ids: &[String]) -> Vec<String> {
     ids.iter()
-        .map(|id| brightness_monitor_path(id).unwrap_or_else(|| id.clone()))
+        .map(|id| scheduled_monitor_path(id).unwrap_or_else(|| id.clone()))
         .collect()
+}
+
+fn scheduled_brightness_scope(device_ids: &[String], test: bool) -> Option<Option<Vec<String>>> {
+    if device_ids.iter().any(|id| id == "@all") {
+        return Some(None);
+    }
+    let ids: Vec<_> = if test {
+        simulated_brightness_scope(device_ids)
+    } else {
+        device_ids
+            .iter()
+            .filter_map(|id| scheduled_monitor_path(id))
+            .collect()
+    };
+    (!ids.is_empty()).then_some(Some(ids))
 }
 
 unsafe fn submit_scheduled_brightness(
@@ -7490,20 +7569,10 @@ unsafe fn submit_scheduled_brightness(
     let transition_ms = state(|s| scheduled_transition(&s.saved, interpolated)).unwrap_or(0);
     // Scheduled targets carry their own display identities, independent of the simulated-off selection.
     let test = state(|s| s.opts.test).unwrap_or(false);
-    let ids: Vec<_> = if test {
-        simulated_brightness_scope(&command.device_ids)
-    } else {
-        command
-            .device_ids
-            .iter()
-            .filter_map(|id| brightness_monitor_path(id))
-            .collect()
-    };
-    if ids.is_empty() {
+    let Some(scope) = scheduled_brightness_scope(&command.device_ids, test) else {
         return false;
-    }
-    let scope = Some(Some(ids));
-    submit_brightness_inner(command, false, None, scope, transition_ms, announce)
+    };
+    submit_brightness_inner(command, false, None, Some(scope), transition_ms, announce)
 }
 
 unsafe fn request_scheduled_brightness_map(values: BTreeMap<String, u32>) {
@@ -8498,7 +8567,7 @@ unsafe fn handle_udp_request(lparam: LPARAM) {
                             name: d.name.clone(),
                             kind: if d.channel == "WMI" {
                                 "wmi".into()
-                            } else if d.channel == "SDR 白级" {
+                            } else if d.channel.starts_with("HDR") {
                                 "hdr".into()
                             } else {
                                 "ddcci".into()
@@ -9233,7 +9302,8 @@ unsafe fn receive_reports() {
                                     s.saved.brightness_calibration != cfg.brightness_calibration;
                                 let snapshot_invalidated = scope_changed
                                     || calibration_changed
-                                    || s.saved.display_preferences != cfg.display_preferences;
+                                    || s.saved.display_preferences != cfg.display_preferences
+                                    || s.saved.hdr_auto_sdr != cfg.hdr_auto_sdr;
                                 if snapshot_invalidated {
                                     s.invalidate_display_snapshot();
                                 }
@@ -9567,7 +9637,7 @@ unsafe fn receive_reports() {
                                     .iter()
                                     .map(|display| p::DisplayReading {
                                         name: display.name.clone(),
-                                        detail: display.channel.into(),
+                                        detail: display.channel.clone(),
                                         device_id: Some(display.id.clone()),
                                         percent: Some(display.percent),
                                     })
@@ -9942,6 +10012,20 @@ unsafe fn receive_reports() {
                         continue;
                     }
                     show_settings();
+                }
+                if matches!(op, Operation::Dark | Operation::Light | Operation::Measure) {
+                    let hdr_changed = result
+                        .as_ref()
+                        .is_ok_and(|out| out.changes.iter().any(|c| c.kind == Kind::Hdr));
+                    let until = GetTickCount64().saturating_add(HDR_TOGGLE_SETTLE_MS);
+                    state(|s| {
+                        if s.saved.hdr_off || s.dark_hdr_off || hdr_changed {
+                            s.hdr_toggle_until_tick = s.hdr_toggle_until_tick.max(until);
+                        }
+                        if op == Operation::Light && !pending {
+                            s.dark_hdr_off = false;
+                        }
+                    });
                 }
                 match result {
                     Err(e) => {
@@ -10557,24 +10641,29 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
         }
         WM_DISPLAYCHANGE | WM_MONITOR_TOPOLOGY => {
             close_display_ids();
-            let (panel, vcp_editor, sdr_editor, import_editor) = state(|s| {
+            let now = GetTickCount64();
+            let (panel, vcp_editor, sdr_editor, import_editor, own_hdr_toggle) = state(|s| {
+                let own_hdr_toggle = s.in_own_hdr_toggle(now);
                 pause_automation(s);
-                s.automation_resume_at = s.automation_resume_at.max(GetTickCount64() + 1200);
-                if s.saved.restore_brightness_on_reconnect {
+                s.automation_resume_at = s.automation_resume_at.max(now + 1200);
+                if s.saved.restore_brightness_on_reconnect && !own_hdr_toggle {
                     s.brightness_reapply = Some(BrightnessReapply::DisplayEvent);
                 }
                 if let Some(active) = &s.property_activity {
                     active.binding.store(false, Ordering::Release);
                 }
                 s.invalidate_display_snapshot();
-                (s.settings, s.vcp_editor, s.sdr_editor, s.import_editor)
+                (
+                    s.settings,
+                    s.vcp_editor,
+                    s.sdr_editor,
+                    s.import_editor,
+                    own_hdr_toggle,
+                )
             })
             .unwrap_or_default();
             if IsWindow(vcp_editor).as_bool() {
                 vcp_editor::invalidate(vcp_editor);
-            }
-            if IsWindow(sdr_editor).as_bool() {
-                sdr_editor::invalidate(sdr_editor);
             }
             import_editor::invalidate(import_editor);
             p::set_display_readings(panel, vec![], "显示器连接已变化，请刷新亮度", false);
@@ -10584,8 +10673,19 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                     request_display_snapshot();
                 }
                 Err(error) => {
-                    state(|s| s.displays.clear());
-                    feedback(error);
+                    if !own_hdr_toggle {
+                        state(|s| s.displays.clear());
+                        feedback(error);
+                    }
+                }
+            }
+            if IsWindow(sdr_editor).as_bool() {
+                let connected = state(|s| sdr_editor::still_connected(sdr_editor, &s.displays))
+                    .unwrap_or(false);
+                if connected {
+                    sdr_editor::refresh(sdr_editor);
+                } else {
+                    sdr_editor::invalidate(sdr_editor);
                 }
             }
             let overlay_handle = state(|s| s.overlay).unwrap_or_default();
@@ -10604,8 +10704,10 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                 }) {
                     Ok(()) => {}
                     Err(error) => {
-                        feedback(error);
-                        request(Operation::Light, false);
+                        if !own_hdr_toggle {
+                            feedback(error);
+                            request(Operation::Light, false);
+                        }
                     }
                 }
             }
@@ -11449,6 +11551,8 @@ pub fn run() -> Result<(), String> {
                 profile_recovery_pending: false,
                 profile_retry_after_ms: 0,
                 dark_selection: None,
+                dark_hdr_off: false,
+                hdr_toggle_until_tick: 0,
                 cursor_hidden: false,
                 presentation_trace: vec![],
                 opts: opts.clone(),
@@ -12239,5 +12343,82 @@ mod profile_tests {
         assert!(!normal.to_string_lossy().starts_with(r"\\?\"));
         fs::remove_dir(base.join("child")).unwrap();
         fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn scheduled_brightness_scope_accepts_all_and_hdr_device_paths() {
+        const PATH: &str =
+            r"\\?\DISPLAY#OLED01#5&hdr&0&UID100#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(
+            scheduled_brightness_scope(&["@all".into()], false),
+            Some(None)
+        );
+        assert_eq!(
+            scheduled_brightness_scope(&["@all".into(), format!("ddc:{PATH}")], false),
+            Some(None)
+        );
+        assert_eq!(
+            scheduled_brightness_scope(&[format!("hdr:{PATH}")], false),
+            Some(Some(vec![PATH.to_owned()]))
+        );
+        assert_eq!(
+            scheduled_brightness_scope(&[format!("HDR:{PATH}")], false),
+            Some(Some(vec![PATH.to_owned()]))
+        );
+        assert_eq!(
+            scheduled_brightness_scope(&["hdr:INVALID".into()], false),
+            None
+        );
+        assert_eq!(scheduled_brightness_scope(&[], false), None);
+    }
+
+    #[test]
+    fn hdr_readings_and_tray_contents_render_localized_channel_and_nit_indicators() {
+        const PATH: &str =
+            r"\\?\DISPLAY#OLED01#5&hdr&0&UID100#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let id = format!("ddc:{PATH}");
+        let snapshot = BrightnessSnapshot {
+            inventory: Inventory {
+                devices: vec![Device {
+                    id: id.clone(),
+                    name: "LG OLED".into(),
+                    kind: Kind::External,
+                    access: BrightnessAccess::Dxva2,
+                    min: sdr_white::MIN_RAW,
+                    value: 3000,
+                    max: sdr_white::MAX_RAW,
+                }],
+                warnings: Vec::new(),
+            },
+            sdr: BTreeMap::from([(id, format!("hdr:{}", PATH.to_ascii_lowercase()))]),
+            unavailable: BTreeSet::new(),
+        };
+
+        let zh_cfg = Config {
+            language: Language::ZhCn,
+            ..Config::default()
+        };
+        let zh_readings = display_readings(&snapshot, &zh_cfg);
+        assert_eq!(zh_readings[0].detail, "HDR · SDR 白级 · 240 nit");
+        let zh_tray = tray_contents(&snapshot, &zh_cfg);
+        assert_eq!(zh_tray.displays[0].channel, "HDR · SDR 白级");
+
+        let en_cfg = Config {
+            language: Language::EnUs,
+            ..Config::default()
+        };
+        let en_readings = display_readings(&snapshot, &en_cfg);
+        assert_eq!(en_readings[0].detail, "HDR · SDR White · 240 nit");
+        let en_tray = tray_contents(&snapshot, &en_cfg);
+        assert_eq!(en_tray.displays[0].channel, "HDR · SDR White");
+    }
+
+    #[test]
+    fn own_hdr_toggle_window_shields_active_transitions_and_settle_period() {
+        assert!(is_own_hdr_toggle("darkening", true, 0, 5000));
+        assert!(is_own_hdr_toggle("restoring", true, 0, 5000));
+        assert!(is_own_hdr_toggle("dark", true, 9000, 5000));
+        assert!(!is_own_hdr_toggle("dark", true, 4000, 5000));
+        assert!(!is_own_hdr_toggle("darkening", false, 0, 5000));
     }
 }

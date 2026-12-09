@@ -612,7 +612,7 @@ fn targets() -> Result<Vec<Target>, String> {
         Err("显示拓扑连续变化，请稍后重试".into())
     }
 }
-fn hdr_value(target: &Target) -> Result<Option<u32>, String> {
+fn legacy_hdr_state(target: &Target) -> Result<Option<bool>, String> {
     unsafe {
         let mut info = display::DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
             header: header(
@@ -633,13 +633,19 @@ fn hdr_value(target: &Target) -> Result<Option<u32>, String> {
         if bits & 1 == 0 || bits & (4 | 8) != 0 {
             return Ok(None);
         }
-        Ok(Some(u32::from(bits & 2 != 0)))
+        Ok(Some(bits & 2 != 0))
     }
 }
 
 const GET_ADVANCED_COLOR_INFO_2: display::DISPLAYCONFIG_DEVICE_INFO_TYPE =
     display::DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const SET_HDR_STATE: display::DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    display::DISPLAYCONFIG_DEVICE_INFO_TYPE(16);
+const ADVANCED_COLOR_SUPPORTED: u32 = 1 << 0;
 const ADVANCED_COLOR_ACTIVE: u32 = 1 << 1;
+const ADVANCED_COLOR_LIMITED_BY_POLICY: u32 = 1 << 3;
+const HIGH_DYNAMIC_RANGE_SUPPORTED: u32 = 1 << 4;
+const WIDE_COLOR_SUPPORTED: u32 = 1 << 6;
 const ADVANCED_COLOR_MODE_SDR: u32 = 0;
 const ADVANCED_COLOR_MODE_WCG: u32 = 1;
 const ADVANCED_COLOR_MODE_HDR: u32 = 2;
@@ -652,6 +658,12 @@ struct AdvancedColorInfo2 {
     color_encoding: u32,
     bits_per_color_channel: u32,
     active_color_mode: u32,
+}
+
+#[repr(C)]
+struct SetHdrState {
+    header: display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    enable_hdr: u32,
 }
 
 // Twinkle Tray v1.17.2's windows-hdr module uses this private device packet.
@@ -677,6 +689,10 @@ const _: () = {
     assert!(size_of::<AdvancedColorInfo2>() == 36);
     assert!(offset_of!(AdvancedColorInfo2, header) == 0);
     assert!(offset_of!(AdvancedColorInfo2, active_color_mode) == 32);
+    assert!(size_of::<SetHdrState>() == 24);
+    assert!(align_of::<SetHdrState>() == 4);
+    assert!(offset_of!(SetHdrState, header) == 0);
+    assert!(offset_of!(SetHdrState, enable_hdr) == 20);
     assert!(size_of::<SetSdrWhiteLevel>() == 28);
     assert!(align_of::<SetSdrWhiteLevel>() == 4);
     assert!(offset_of!(SetSdrWhiteLevel, header) == 0);
@@ -689,7 +705,37 @@ fn sdr_windows_error(operation: &str, code: i32) -> String {
     format!("SDR 白级{operation}失败（Windows {code}）：{error}")
 }
 
-fn sdr_hdr_enabled(target: &Target) -> Result<bool, String> {
+fn classify_advanced_color_info_2(
+    flags: u32,
+    active_color_mode: u32,
+) -> Result<Option<bool>, String> {
+    match active_color_mode {
+        ADVANCED_COLOR_MODE_HDR => {
+            if flags & ADVANCED_COLOR_ACTIVE != 0 {
+                Ok(Some(true))
+            } else {
+                Err("无法确认显示器当前的 HDR 状态".into())
+            }
+        }
+        ADVANCED_COLOR_MODE_SDR | ADVANCED_COLOR_MODE_WCG => {
+            // WCG/ACM is never reported as active HDR. Report HDR as supported
+            // and off only when not policy-disabled and either HDR support is
+            // explicitly advertised or advanced color is supported without being
+            // WCG-only.
+            let policy_limited = flags & ADVANCED_COLOR_LIMITED_BY_POLICY != 0;
+            let hdr_supported = (flags & HIGH_DYNAMIC_RANGE_SUPPORTED != 0)
+                || (flags & ADVANCED_COLOR_SUPPORTED != 0 && flags & WIDE_COLOR_SUPPORTED == 0);
+            if !policy_limited && hdr_supported {
+                Ok(Some(false))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err("无法确认显示器当前的 HDR 状态".into()),
+    }
+}
+
+fn query_hdr_state(target: &Target) -> Result<Option<bool>, String> {
     let mut info = AdvancedColorInfo2 {
         header: header(
             GET_ADVANCED_COLOR_INFO_2,
@@ -704,27 +750,23 @@ fn sdr_hdr_enabled(target: &Target) -> Result<bool, String> {
     };
     let code = unsafe { display::DisplayConfigGetDeviceInfo(from_mut(&mut info).cast()) };
     if code == 0 {
-        return match info.active_color_mode {
-            ADVANCED_COLOR_MODE_SDR | ADVANCED_COLOR_MODE_WCG => Ok(false),
-            ADVANCED_COLOR_MODE_HDR if info.flags & ADVANCED_COLOR_ACTIVE != 0 => Ok(true),
-            _ => Err("无法确认显示器当前的 HDR 状态".into()),
-        };
+        return classify_advanced_color_info_2(info.flags, info.active_color_mode);
     }
-    // GET_ADVANCED_COLOR_INFO_2 (15) was added in Windows 11 24H2 (build 26100).
-    // Earlier Windows 10 and Windows 11 21H2–23H2 builds fall back to legacy
-    // GET_ADVANCED_COLOR_INFO (9), which already rejects wideColorEnforced (ACM).
+    // GET_ADVANCED_COLOR_INFO_2 (15) was added in Windows 11 24H2, and some
+    // virtual/DisplayLink drivers still reject it even on 24H2. Fall back to
+    // legacy GET_ADVANCED_COLOR_INFO (9) on any OS build.
     if code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32 {
-        let mut version = system_info::OSVERSIONINFOW {
-            dwOSVersionInfoSize: size_of::<system_info::OSVERSIONINFOW>() as u32,
-            ..Default::default()
-        };
-        unsafe { system_info::GetVersionExW(&mut version) }
-            .map_err(|error| format!("读取 Windows 版本失败：{error}"))?;
-        if version.dwMajorVersion == 10 && version.dwBuildNumber < 26100 {
-            return hdr_value(target).map(|value| value == Some(1));
-        }
+        return legacy_hdr_state(target);
     }
     Err(sdr_windows_error("读取 HDR 状态", code))
+}
+
+fn hdr_value(target: &Target) -> Result<Option<u32>, String> {
+    query_hdr_state(target).map(|state| state.map(u32::from))
+}
+
+fn sdr_hdr_enabled(target: &Target) -> Result<bool, String> {
+    query_hdr_state(target).map(|state| state == Some(true))
 }
 
 /// A DisplayConfig target whose full identity and active path are checked again
@@ -2014,18 +2056,33 @@ impl Native {
             ),
             Kind::Hdr => {
                 let target = self.target_binding(id).ok_or("原 HDR 屏已断开")?;
-                let state = display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+                let enable = u32::from(value != 0);
+                let state2 = SetHdrState {
                     header: header(
-                        display::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
-                        size_of::<display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
+                        SET_HDR_STATE,
+                        size_of::<SetHdrState>(),
                         target.adapter,
                         target.target,
                     ),
-                    Anonymous: display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 {
-                        value: u32::from(value != 0),
-                    },
+                    enable_hdr: enable,
                 };
-                let code = unsafe { display::DisplayConfigSetDeviceInfo(&state.header) };
+                let mut code =
+                    unsafe { display::DisplayConfigSetDeviceInfo(from_ref(&state2).cast()) };
+                if code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32
+                {
+                    let legacy = display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+                        header: header(
+                            display::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                            size_of::<display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
+                            target.adapter,
+                            target.target,
+                        ),
+                        Anonymous: display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 {
+                            value: enable,
+                        },
+                    };
+                    code = unsafe { display::DisplayConfigSetDeviceInfo(&legacy.header) };
+                }
                 if code != 0 {
                     return Err(format!("HDR 写入失败（{code}）"));
                 }
@@ -2117,6 +2174,66 @@ mod sdr_binding_tests {
             Ok(1763)
         });
         assert_eq!(during_read.unwrap_err(), "原设备已移除");
+    }
+
+    #[test]
+    fn advanced_color_info_2_distinguishes_hdr_from_wcg_and_policy_disabled() {
+        // HDR active
+        assert_eq!(
+            classify_advanced_color_info_2(
+                ADVANCED_COLOR_SUPPORTED | ADVANCED_COLOR_ACTIVE | HIGH_DYNAMIC_RANGE_SUPPORTED,
+                ADVANCED_COLOR_MODE_HDR
+            ),
+            Ok(Some(true))
+        );
+        // HDR supported and off in SDR mode
+        assert_eq!(
+            classify_advanced_color_info_2(
+                ADVANCED_COLOR_SUPPORTED | HIGH_DYNAMIC_RANGE_SUPPORTED,
+                ADVANCED_COLOR_MODE_SDR
+            ),
+            Ok(Some(false))
+        );
+        // HDR monitor currently running WCG/ACM: NEVER reported as active HDR
+        assert_eq!(
+            classify_advanced_color_info_2(
+                ADVANCED_COLOR_SUPPORTED
+                    | ADVANCED_COLOR_ACTIVE
+                    | HIGH_DYNAMIC_RANGE_SUPPORTED
+                    | WIDE_COLOR_SUPPORTED,
+                ADVANCED_COLOR_MODE_WCG
+            ),
+            Ok(Some(false))
+        );
+        // WCG/ACM-only monitor (no HDR support): None
+        assert_eq!(
+            classify_advanced_color_info_2(
+                ADVANCED_COLOR_SUPPORTED | ADVANCED_COLOR_ACTIVE | WIDE_COLOR_SUPPORTED,
+                ADVANCED_COLOR_MODE_WCG
+            ),
+            Ok(None)
+        );
+        // Policy-limited HDR monitor: None
+        assert_eq!(
+            classify_advanced_color_info_2(
+                ADVANCED_COLOR_SUPPORTED
+                    | HIGH_DYNAMIC_RANGE_SUPPORTED
+                    | ADVANCED_COLOR_LIMITED_BY_POLICY,
+                ADVANCED_COLOR_MODE_SDR
+            ),
+            Ok(None)
+        );
+        // SDR-only monitor: None
+        assert_eq!(
+            classify_advanced_color_info_2(0, ADVANCED_COLOR_MODE_SDR),
+            Ok(None)
+        );
+        // HDR mode without active flag or unknown mode: Err
+        assert!(
+            classify_advanced_color_info_2(ADVANCED_COLOR_SUPPORTED, ADVANCED_COLOR_MODE_HDR)
+                .is_err()
+        );
+        assert!(classify_advanced_color_info_2(ADVANCED_COLOR_SUPPORTED, 99).is_err());
     }
 }
 
@@ -2655,6 +2772,25 @@ impl Backend for Native {
     ) -> Result<Inventory, String> {
         self.scan_with_access(request, self.access.selected(selected), false)
             .map(|(inventory, _)| inventory)
+    }
+    fn active_hdr_display_paths(&mut self) -> Vec<String> {
+        if self.test_mode {
+            return Vec::new();
+        }
+        let Ok(topology) = targets() else {
+            return Vec::new();
+        };
+        if validate_target_identities(&topology).is_err() {
+            return Vec::new();
+        }
+        topology
+            .into_iter()
+            .filter(|target| {
+                self.access.allows(&format!("hdr:{}", target.id), Kind::Hdr)
+                    && sdr_hdr_enabled(target).unwrap_or(false)
+            })
+            .map(|target| target.id)
+            .collect()
     }
     fn sdr_level(&mut self, id: &str) -> Result<Option<u32>, String> {
         let result = self

@@ -353,6 +353,9 @@ pub trait Backend {
     }
     fn write(&mut self, id: &str, kind: Kind, value: u32) -> Result<(), String>;
     fn read(&mut self, id: &str, kind: Kind) -> Result<u32, String>;
+    fn active_hdr_display_paths(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// None is a confirmed inactive HDR state. An unavailable probe must not
     /// fall through to another brightness channel.
     fn sdr_level(&mut self, _id: &str) -> Result<Option<u32>, String> {
@@ -485,7 +488,7 @@ pub(crate) fn confirm_sdr_change_after_snapshot<T: ?Sized>(
     let mut verify_reads = 0;
     let result = (|| {
         if !current() {
-            return Ok(false);
+            return Ok(None);
         }
         if change.before != change.value {
             write(state, change.value)?;
@@ -493,15 +496,15 @@ pub(crate) fn confirm_sdr_change_after_snapshot<T: ?Sized>(
         let verify_started = Instant::now();
         loop {
             if !current() {
-                return Ok(false);
+                return Ok(None);
             }
             verify_reads += 1;
             let actual = read(state)?;
             if !current() {
-                return Ok(false);
+                return Ok(None);
             }
-            if actual == change.value {
-                return Ok(true);
+            if crate::sdr_white::readback_matches(change.value, actual, true) {
+                return Ok(Some(actual));
             }
             if verify_started.elapsed() >= Duration::from_millis(600) {
                 return Err(format!(
@@ -512,7 +515,11 @@ pub(crate) fn confirm_sdr_change_after_snapshot<T: ?Sized>(
             thread::sleep(Duration::from_millis(20));
         }
     })();
-    let confirmed = matches!(result, Ok(true));
+    let after = match &result {
+        Ok(Some(actual)) => Some(*actual),
+        _ => None,
+    };
+    let confirmed = after.is_some();
     let error = result
         .as_ref()
         .err()
@@ -522,7 +529,7 @@ pub(crate) fn confirm_sdr_change_after_snapshot<T: ?Sized>(
         device_id: change.device_id.clone(),
         requested: change.value,
         before: change.before,
-        after: confirmed.then_some(change.value),
+        after,
         confirmed,
         verify_reads,
         elapsed_ms: batch_start.elapsed().as_secs_f64() * 1000.0,
@@ -875,7 +882,15 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
         self.store.save(&journal)?;
         self.journal = Some(journal.clone());
         out.prepare_ms = milliseconds(total.elapsed());
-        self.apply_groups(&journal.entries, false, &current, &mut out, None);
+        let initial_entries = journal.entries.clone();
+        self.apply_groups(
+            &initial_entries,
+            false,
+            &current,
+            &mut out,
+            None,
+            Some((cfg, &mut journal)),
+        );
         if cfg.dim_order == DimOrder::DimFirst && current() {
             self.backend.present(true, hide)?;
             out.presentation_ms = Some(total.elapsed().as_secs_f64() * 1000.0);
@@ -970,6 +985,7 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
                 } else {
                     Some(journal.cursor_hidden)
                 },
+                None,
             )
         };
         let mut presentation_confirmed = false;
@@ -1038,8 +1054,9 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
         current: &(dyn Fn() -> bool + Sync),
         out: &mut Outcome,
         reveal: Option<bool>,
+        post_hdr_scan: Option<(&Config, &mut Journal)>,
     ) -> Option<PresentationAck> {
-        let (hdr, brightness): (Vec<_>, Vec<_>) = devices
+        let (hdr, mut brightness): (Vec<_>, Vec<_>) = devices
             .iter()
             .map(|device| Change {
                 device: device.clone(),
@@ -1051,16 +1068,98 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
         let mut presentation = None;
         let mut hdr_confirmed = true;
         let hdr_requested = !hdr.is_empty();
-        for (stage, changes) in [hdr, brightness].into_iter().enumerate() {
+        if !hdr.is_empty() {
             if !current() {
                 out.superseded = true;
-                break;
+                return presentation;
             }
-            if changes.is_empty() {
-                continue;
+            let group_started = out.elapsed_ms;
+            let batch = Instant::now();
+            let results = self.backend.apply(&hdr, current);
+            hdr_confirmed =
+                results.len() == hdr.len() && results.iter().all(|r| matches!(r.result, Ok(true)));
+            let hdr_any_confirmed = results.iter().any(|r| matches!(r.result, Ok(true)));
+            record_change_results(results, group_started, out);
+            out.elapsed_ms = out.elapsed_ms.saturating_add(milliseconds(batch.elapsed()));
+            if let Some((cfg, journal)) = post_hdr_scan {
+                if cfg.hdr_off
+                    && (cfg.dim_external || cfg.dim_internal)
+                    && hdr_any_confirmed
+                    && current()
+                {
+                    let started = Instant::now();
+                    match self.backend.scan_selected(
+                        ScanRequest {
+                            external: cfg.dim_external,
+                            internal: cfg.dim_internal,
+                            hdr: false,
+                        },
+                        cfg.selected_displays.as_deref(),
+                    ) {
+                        Ok(rescan) => {
+                            let new_devices: Vec<_> = rescan
+                                .devices
+                                .into_iter()
+                                .filter(|device| {
+                                    let kind_enabled = match device.kind {
+                                        Kind::External => cfg.dim_external,
+                                        Kind::Internal => cfg.dim_internal,
+                                        Kind::Hdr => false,
+                                    };
+                                    kind_enabled
+                                        && !journal.entries.iter().any(|existing| {
+                                            existing.kind == device.kind
+                                                && existing.id.eq_ignore_ascii_case(&device.id)
+                                        })
+                                })
+                                .collect();
+                            if !new_devices.is_empty() && current() {
+                                let mut candidate = journal.clone();
+                                candidate.entries.extend(new_devices.clone());
+                                candidate.update_version();
+                                match candidate
+                                    .validate()
+                                    .and_then(|()| self.store.save(&candidate))
+                                {
+                                    Ok(()) => {
+                                        for device in &new_devices {
+                                            if !device.name.is_empty() {
+                                                let zh_prefix = format!("{}：", device.name);
+                                                let ascii_prefix = format!("{}:", device.name);
+                                                out.warnings.retain(|warning| {
+                                                    !warning.starts_with(&zh_prefix)
+                                                        && !warning.starts_with(&ascii_prefix)
+                                                });
+                                            }
+                                        }
+                                        *journal = candidate;
+                                        self.journal = Some(journal.clone());
+                                        brightness.extend(new_devices.into_iter().map(|device| {
+                                            Change {
+                                                value: device.min,
+                                                device,
+                                            }
+                                        }));
+                                    }
+                                    Err(error) => out.warnings.push(error),
+                                }
+                            }
+                        }
+                        Err(error) => out.warnings.push(error),
+                    }
+                    out.prepare_ms = out
+                        .prepare_ms
+                        .saturating_add(milliseconds(started.elapsed()));
+                }
             }
-            if stage == 1 && hdr_requested {
-                let entries: Vec<_> = changes.iter().map(|c| c.device.clone()).collect();
+        }
+        if !current() {
+            out.superseded = true;
+            return presentation;
+        }
+        if !brightness.is_empty() {
+            if hdr_requested {
+                let entries: Vec<_> = brightness.iter().map(|c| c.device.clone()).collect();
                 let started = Instant::now();
                 let rebound = self.backend.rebind_brightness(&entries);
                 out.prepare_ms = out
@@ -1072,44 +1171,45 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
                         // Retain every original brightness record; never run a
                         // batch against resources from before the HDR change.
                         out.warnings.push(error);
-                        break;
+                        out.superseded |= !current();
+                        return presentation;
                     }
                 }
                 if !current() {
                     out.superseded = true;
-                    break;
+                    return presentation;
                 }
             }
             let group_started = out.elapsed_ms;
             let batch = Instant::now();
-            let results = if let Some(hidden) = reveal.filter(|_| stage == 1 && hdr_confirmed) {
-                let restored = self.backend.apply_restore(&changes, current, hidden);
+            let results = if let Some(hidden) = reveal.filter(|_| hdr_confirmed) {
+                let restored = self.backend.apply_restore(&brightness, current, hidden);
                 presentation = restored.presentation;
                 restored.changes
             } else {
-                self.backend.apply(&changes, current)
+                self.backend.apply(&brightness, current)
             };
-            if stage == 0 {
-                hdr_confirmed = results.len() == changes.len()
-                    && results.iter().all(|r| matches!(r.result, Ok(true)));
-            }
-            for result in results {
-                out.write_ms = out.write_ms.max(
-                    (f64::from(group_started) + result.started_ms + result.write_ms)
-                        .ceil()
-                        .min(u32::MAX as f64) as u32,
-                );
-                match &result.result {
-                    Ok(true) => out.channels += 1,
-                    Ok(false) => out.superseded = true,
-                    Err(error) => out.warnings.push(error.clone()),
-                }
-                out.changes.push(result);
-            }
+            record_change_results(results, group_started, out);
             out.elapsed_ms = out.elapsed_ms.saturating_add(milliseconds(batch.elapsed()));
         }
         out.superseded |= !current();
         presentation
+    }
+}
+
+fn record_change_results(results: Vec<ChangeResult>, group_started: u32, out: &mut Outcome) {
+    for result in results {
+        out.write_ms = out.write_ms.max(
+            (f64::from(group_started) + result.started_ms + result.write_ms)
+                .ceil()
+                .min(u32::MAX as f64) as u32,
+        );
+        match &result.result {
+            Ok(true) => out.channels += 1,
+            Ok(false) => out.superseded = true,
+            Err(error) => out.warnings.push(error.clone()),
+        }
+        out.changes.push(result);
     }
 }
 fn merge_restore_attempts(mut first: Outcome, retry: Outcome) -> Outcome {
@@ -2002,5 +2102,149 @@ mod tests {
         );
         assert!(matches!(result.result, Ok(true)));
         assert_eq!(*events.lock().unwrap(), ["write", "ack", "read"]);
+    }
+
+    #[test]
+    fn confirm_sdr_change_accepts_quantized_restore_and_records_actual_value() {
+        let change = SdrChange {
+            logical_id: "ddc:oled".into(),
+            device_id: "hdr:oled".into(),
+            name: "LG OLED".into(),
+            before: 3000,
+            value: 1763,
+        };
+        let mut current_raw = 3000u32;
+        let result = confirm_sdr_change_after_snapshot(
+            &mut current_raw,
+            &change,
+            &|| true,
+            Instant::now(),
+            |raw| Ok(*raw),
+            |raw, target| {
+                *raw = ((target + 25) / 50) * 50;
+                Ok(())
+            },
+        );
+        assert!(result.confirmed);
+        assert_eq!(result.after, Some(1750));
+        assert!(result.error.is_none());
+
+        // Far-off readback still fails with timeout error.
+        let mut stuck = 2500u32;
+        let failed = confirm_sdr_change_after_snapshot(
+            &mut stuck,
+            &change,
+            &|| true,
+            Instant::now(),
+            |raw| Ok(*raw),
+            |_, _| Ok(()),
+        );
+        assert!(!failed.confirmed);
+        assert_eq!(failed.after, None);
+        assert!(failed.error.unwrap().contains("超时"));
+    }
+
+    #[test]
+    fn dark_discovers_and_persists_ddc_baseline_unblocked_after_hdr_off() {
+        struct HdrBlocksDdc {
+            hdr: u32,
+            ddc: u32,
+            store: Rc<MemoryStore>,
+            writes: Vec<(String, Kind, u32)>,
+        }
+        impl Backend for HdrBlocksDdc {
+            fn scan(&mut self) -> Result<Inventory, String> {
+                let mut devices = vec![Device {
+                    id: "hdr:oled".into(),
+                    name: "LG OLED HDR".into(),
+                    kind: Kind::Hdr,
+                    access: BrightnessAccess::Dxva2,
+                    min: 0,
+                    value: self.hdr,
+                    max: 1,
+                }];
+                let mut warnings = Vec::new();
+                if self.hdr == 0 {
+                    devices.push(Device {
+                        id: "ddc:oled".into(),
+                        name: "LG OLED".into(),
+                        kind: Kind::External,
+                        access: BrightnessAccess::Dxva2,
+                        min: 0,
+                        value: self.ddc,
+                        max: 100,
+                    });
+                } else {
+                    warnings.push("LG OLED：DDC 亮度读取失败".into());
+                }
+                Ok(Inventory { devices, warnings })
+            }
+            fn write(&mut self, id: &str, kind: Kind, value: u32) -> Result<(), String> {
+                assert!(
+                    self.store.saved.borrow().as_ref().is_some_and(|journal| {
+                        journal.entries.iter().any(|d| d.id == id && d.kind == kind)
+                    }),
+                    "baseline for {id} must be persisted before hardware write"
+                );
+                match kind {
+                    Kind::Hdr => self.hdr = value,
+                    Kind::External => {
+                        assert_eq!(self.hdr, 0, "DDC write must run after HDR off");
+                        self.ddc = value;
+                    }
+                    Kind::Internal => unreachable!(),
+                }
+                self.writes.push((id.into(), kind, value));
+                Ok(())
+            }
+            fn read(&mut self, _id: &str, kind: Kind) -> Result<u32, String> {
+                Ok(match kind {
+                    Kind::Hdr => self.hdr,
+                    Kind::External => self.ddc,
+                    Kind::Internal => unreachable!(),
+                })
+            }
+            fn cursor(&mut self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn remote_active(&self) -> bool {
+                false
+            }
+        }
+
+        let store = Rc::new(MemoryStore::default());
+        let backend = HdrBlocksDdc {
+            hdr: 1,
+            ddc: 65,
+            store: store.clone(),
+            writes: Vec::new(),
+        };
+        let mut engine = Engine::new(backend, store.clone()).unwrap();
+        let cfg = Config {
+            hdr_off: true,
+            dim_external: true,
+            dim_internal: false,
+            cursor_mode: CursorMode::Keep,
+            ..Config::default()
+        };
+        let dark = engine.dark(&cfg, || true).unwrap();
+        assert!(dark.warnings.is_empty(), "{:?}", dark.warnings);
+        assert_eq!(dark.channels, 2);
+        assert_eq!(engine.backend.hdr, 0);
+        assert_eq!(engine.backend.ddc, 0);
+        assert_eq!(
+            engine.backend.writes,
+            vec![
+                ("hdr:oled".into(), Kind::Hdr, 0),
+                ("ddc:oled".into(), Kind::External, 0),
+            ]
+        );
+        let saved = store.saved.borrow().clone().unwrap();
+        let ddc_entry = saved
+            .entries
+            .iter()
+            .find(|entry| entry.id == "ddc:oled" && entry.kind == Kind::External)
+            .expect("post-HDR-off DDC baseline must be saved in recovery journal");
+        assert_eq!(ddc_entry.value, 65);
     }
 }

@@ -339,6 +339,10 @@ fn target_nits(input: &str) -> Option<u32> {
         .filter(|nits| (80..=480).contains(nits) && nits.is_multiple_of(4))
 }
 
+fn nearest_step_nits(raw: u32) -> u32 {
+    (((u64::from(raw) + 25) / 50) * 4).clamp(80, 480) as u32
+}
+
 unsafe fn render(hwnd: HWND, state: &Editor, reset_input: bool) {
     let _batch = WindowRedrawBatch::new(hwnd);
     let pending = state.request.get().map(|(_, action)| action);
@@ -371,8 +375,7 @@ unsafe fn render(hwnd: HWND, state: &Editor, reset_input: bool) {
     set_text(control(hwnd, STATUS), &message);
     if reset_input {
         let value = raw
-            .filter(|raw| raw.is_multiple_of(50))
-            .map(|raw| (raw / 50 * 4).to_string())
+            .map(|raw| nearest_step_nits(raw).to_string())
             .unwrap_or_default();
         set_text(control(hwnd, TARGET), &value);
     }
@@ -409,6 +412,17 @@ unsafe fn submit(hwnd: HWND, state: &Editor, action: Action) {
             set_text(control(hwnd, STATUS), &error);
         }
     }
+}
+
+pub(crate) unsafe fn still_connected(hwnd: HWND, displays: &[DisplayInfo]) -> bool {
+    editor(hwnd).is_some_and(|state| {
+        let Some((selected_id, _)) = state.displays.get(state.selected.get()) else {
+            return false;
+        };
+        displays
+            .iter()
+            .any(|display| selected_id.eq_ignore_ascii_case(&format!("hdr:{}", display.id)))
+    })
 }
 
 pub(crate) unsafe fn refresh(hwnd: HWND) {
@@ -606,7 +620,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 #[cfg(test)]
 mod tests {
-    use super::target_nits;
+    use super::{nearest_step_nits, target_nits};
 
     #[test]
     fn white_level_input_preserves_nits_and_rejects_out_of_step_values() {
@@ -616,5 +630,16 @@ mod tests {
         for input in ["", "79", "81", "100.5", "479", "481", "-4"] {
             assert_eq!(target_nits(input), None);
         }
+    }
+
+    #[test]
+    fn non_step_raw_white_level_rounds_to_nearest_four_nit_step_within_bounds() {
+        assert_eq!(nearest_step_nits(1000), 80);
+        assert_eq!(nearest_step_nits(1763), 140);
+        assert_eq!(nearest_step_nits(1775), 144);
+        assert_eq!(nearest_step_nits(3000), 240);
+        assert_eq!(nearest_step_nits(6000), 480);
+        assert_eq!(nearest_step_nits(0), 80);
+        assert_eq!(nearest_step_nits(9000), 480);
     }
 }
