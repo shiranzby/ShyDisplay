@@ -330,6 +330,12 @@ impl Default for Hotkey {
     }
 }
 impl Hotkey {
+    pub const fn default_physical() -> Self {
+        Self {
+            modifiers: 3,
+            key: 0x44,
+        }
+    }
     pub fn is_mouse(self) -> bool {
         matches!(self.key, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
     }
@@ -830,12 +836,12 @@ impl Default for Config {
             close_action: CloseAction::Hide,
             autostart: false,
             hotkey: Hotkey::default(),
-            hotkey_double_click: false,
-            physical_hotkey: None,
+            hotkey_double_click: true,
+            physical_hotkey: Some(Hotkey::default_physical()),
             brightness_hotkeys: BrightnessHotkeys::default(),
             vcp_hotkeys: Vec::new(),
             preset_hotkeys: Vec::new(),
-            physical_double_click: false,
+            physical_double_click: true,
             desktop_trigger_enabled: false,
             desktop_hotkey: Hotkey {
                 modifiers: 0,
@@ -1018,8 +1024,29 @@ impl Config {
                 object.insert("desktop_double_click".into(), Value::Bool(true));
             }
         }
+        let has_explicit_physical_hotkey = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("physical_hotkey"));
         let mut cfg: Self =
             serde_json::from_value(value).map_err(|e| format!("配置读取失败：{e}"))?;
+        // Preserve legacy configs that bound Ctrl+Alt+D to simulated dim before
+        // physical_hotkey gained Ctrl+Alt+D as its built-in default.
+        if !has_explicit_physical_hotkey
+            && cfg.physical_hotkey.is_some_and(|key| {
+                key == cfg.hotkey
+                    || (cfg.desktop_trigger_enabled && key == cfg.desktop_hotkey)
+                    || cfg.brightness_hotkeys.keys.contains(&Some(key))
+                    || cfg
+                        .brightness_hotkeys
+                        .sequences
+                        .iter()
+                        .any(|seq| seq.key == key)
+                    || cfg.vcp_hotkeys.iter().any(|binding| binding.key == key)
+                    || cfg.preset_hotkeys.iter().any(|binding| binding.key == key)
+            })
+        {
+            cfg.physical_hotkey = None;
+        }
         // Silent launch belongs to the startup command, never manual launch.
         cfg.extra.remove("silent_start");
         cfg.validate()?;
@@ -1208,8 +1235,31 @@ mod tests {
     fn independent_trigger_preferences_and_all_mouse_names_persist() {
         let old = Config::decode("{}").unwrap();
         assert!(!old.desktop_trigger_enabled);
-        assert!(!old.hotkey_double_click);
+        assert_eq!(
+            old.hotkey,
+            Hotkey {
+                modifiers: 3,
+                key: 0x53
+            }
+        );
+        assert_eq!(old.hotkey.label(), "Ctrl + Alt + S");
+        assert!(old.hotkey_double_click);
+        assert_eq!(
+            old.physical_hotkey,
+            Some(Hotkey {
+                modifiers: 3,
+                key: 0x44
+            })
+        );
+        assert_eq!(
+            old.physical_hotkey.map(Hotkey::label).as_deref(),
+            Some("Ctrl + Alt + D")
+        );
+        assert!(old.physical_double_click);
         assert!(old.desktop_double_click);
+        // Legacy configs binding Ctrl+Alt+D to simulated dim still load cleanly.
+        let legacy_conflict = Config::decode(r#"{"hotkey":{"modifiers":3,"key":68}}"#).unwrap();
+        assert_eq!(legacy_conflict.physical_hotkey, None);
         assert_eq!(
             old.desktop_hotkey,
             Hotkey {

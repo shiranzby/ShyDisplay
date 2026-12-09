@@ -149,6 +149,8 @@ pub const NAV_DISPLAYS: i32 = 2202;
 pub const NAV_TRIGGERS: i32 = 2203;
 pub const NAV_AUTOMATION: i32 = 2204;
 pub const NAV_SETTINGS: i32 = 2205;
+pub const NAV_SCREEN_OFF: i32 = 2206;
+pub const NAV_APPEARANCE: i32 = 2207;
 
 const BODY_H: i32 = 164;
 const FLUENT_TITLEBAR_H: i32 = 42;
@@ -188,14 +190,45 @@ enum RowKind {
 pub enum Page {
     Overview,
     Displays,
+    ScreenOff,
     Triggers,
     Automation,
+    Appearance,
     Settings,
 }
 
 impl Page {
     fn has_brightness_controls(self) -> bool {
-        matches!(self, Self::Overview | Self::Displays)
+        matches!(self, Self::Overview)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DisclosureFlags {
+    gamma_enabled: bool,
+    delay_mode: bool,
+    desktop_enabled: bool,
+    schedule_enabled: bool,
+    als_enabled: bool,
+    als_yocto: bool,
+    idle_enabled: bool,
+    tray_wheel_enabled: bool,
+    udp_enabled: bool,
+}
+
+impl DisclosureFlags {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            gamma_enabled: cfg.gamma_dim.enabled,
+            delay_mode: cfg.restore_mode == RestoreMode::Delay,
+            desktop_enabled: cfg.desktop_trigger_enabled,
+            schedule_enabled: cfg.schedule_enabled,
+            als_enabled: cfg.ambient_light.enabled,
+            als_yocto: cfg.ambient_light.source == AmbientSource::YoctoHttp,
+            idle_enabled: cfg.idle.enabled,
+            tray_wheel_enabled: cfg.tray_wheel_enabled,
+            udp_enabled: cfg.udp_server.enabled,
+        }
     }
 }
 
@@ -487,6 +520,7 @@ struct Panel {
     last_values: RefCell<Vec<(i32, String)>>,
     footer: Cell<i32>,
     page: Cell<Page>,
+    disclosure: Cell<DisclosureFlags>,
     display_readings: RefCell<Vec<DisplayReading>>,
     display_status: RefCell<String>,
     display_interactive: Cell<bool>,
@@ -864,7 +898,7 @@ impl Panel {
                     "托盘浮层打开时使用短过渡，遵循系统辅助功能设置",
                     "Short tray flyout transition; honors Windows animation setting",
                 ),
-                group: 2,
+                group: 19,
                 kind: RowKind::Toggle(INTERFACE_MOTION),
             },
             Row {
@@ -873,7 +907,7 @@ impl Panel {
                     "系统不支持透明效果时显示纯色",
                     "Falls back to solid when transparency is unavailable",
                 ),
-                group: 2,
+                group: 19,
                 kind: RowKind::Choice(vec![
                     (MATERIAL_SYSTEM, l("系统效果", "System"), 124),
                     (MATERIAL_SOLID, l("纯色", "Solid"), 94),
@@ -885,7 +919,7 @@ impl Panel {
                     "选择通知区域图标，自动适配浅深色任务栏",
                     "Auto-adapts icon color to light/dark taskbars",
                 ),
-                group: 2,
+                group: 19,
                 kind: RowKind::Choice(vec![
                     (TRAY_ICON_BRAND, l("品牌图标", "Brand"), 124),
                     (TRAY_ICON_BRIGHTNESS, l("亮度图标", "Brightness"), 124),
@@ -963,7 +997,7 @@ impl Panel {
                     "在托盘面板直接展示 VCP 属性、SDR 白级与软件压暗快捷入口",
                     "Show VCP, SDR white and Gamma dim shortcuts inside the tray popup",
                 ),
-                group: 13,
+                group: 19,
                 kind: RowKind::Toggle(TRAY_INLINE_CONTROLS),
             },
             Row {
@@ -993,7 +1027,7 @@ impl Panel {
                     "根据环境光照度自动调节亮度，手动调光后让步 10 分钟",
                     "Adjust brightness from ambient lux; yields 10 min after manual edits",
                 ),
-                group: 14,
+                group: 18,
                 kind: RowKind::Toggle(ALS_ENABLED),
             },
             Row {
@@ -1002,7 +1036,7 @@ impl Panel {
                     "Windows 内置 ALS 或局域网 Yocto-Light VirtualHub",
                     "Windows built-in ALS or local Yocto-Light VirtualHub",
                 ),
-                group: 14,
+                group: 18,
                 kind: RowKind::Choice(vec![
                     (
                         ALS_SOURCE_WINDOWS,
@@ -1015,7 +1049,7 @@ impl Panel {
             Row {
                 title: l("环境光采样间隔", "Ambient poll interval"),
                 desc: l("1–60 秒，默认 5 秒", "1–60 seconds (default 5)"),
-                group: 14,
+                group: 18,
                 kind: RowKind::Time(ALS_POLL_SECS),
             },
             Row {
@@ -1024,7 +1058,7 @@ impl Panel {
                     "例如 http://127.0.0.1:4444/api/lightSensor.json",
                     "e.g. http://127.0.0.1:4444/api/lightSensor.json",
                 ),
-                group: 14,
+                group: 18,
                 kind: RowKind::Time(ALS_YOCTO_URL),
             },
             Row {
@@ -1265,7 +1299,7 @@ impl Panel {
                     "指针停在应用的托盘图标上时滚动",
                     "Scroll mouse wheel over the tray icon to adjust brightness",
                 ),
-                group: 8,
+                group: 20,
                 kind: RowKind::Toggle(TRAY_WHEEL),
             },
             Row {
@@ -1274,13 +1308,13 @@ impl Panel {
                     "每格增加或减少的百分比点",
                     "Percentage delta per wheel notch",
                 ),
-                group: 8,
+                group: 20,
                 kind: RowKind::Time(TRAY_WHEEL_STEP),
             },
             Row {
                 title: l("反向滚轮", "Reverse scroll"),
                 desc: l("向上滚动时降低亮度", "Scroll up to decrease brightness"),
-                group: 8,
+                group: 20,
                 kind: RowKind::Toggle(TRAY_WHEEL_REVERSE),
             },
             Row {
@@ -1289,7 +1323,7 @@ impl Panel {
                     "托盘菜单、滚轮和快捷键操作后显示结果",
                     "Show brief on-screen readout after brightness actions",
                 ),
-                group: 8,
+                group: 19,
                 kind: RowKind::Toggle(BRIGHTNESS_OSD),
             },
             Row {
@@ -1334,7 +1368,7 @@ impl Panel {
                     "DDC/CI 逐屏路径使用独立选屏；Windows 路径仍作用于全部屏幕",
                     "Independent display list for DDC/CI; Windows path affects all",
                 ),
-                group: 6,
+                group: 17,
                 kind: RowKind::Action(PHYSICAL_SCREENS),
             },
             Row {
@@ -1343,7 +1377,7 @@ impl Panel {
                     "只对 DDC/CI 逐屏生效。关闭电源后可能需要按显示器电源键",
                     "DDC/CI only; Power off may require monitor power button",
                 ),
-                group: 6,
+                group: 17,
                 kind: RowKind::Choice(vec![
                     (PHYSICAL_DDC_POWER_OFF, l("关闭电源", "Power off"), 122),
                     (PHYSICAL_DDC_DPMS_OFF, l("待机熄屏", "DPMS standby"), 136),
@@ -1561,19 +1595,42 @@ impl Panel {
             },
         ]
     }
+    fn row_visible(&self, row: &Row) -> bool {
+        let d = self.disclosure.get();
+        match &row.kind {
+            RowKind::Time(GAMMA_DIM_PERCENT) => d.gamma_enabled,
+            RowKind::Delay => d.delay_mode,
+            RowKind::Hotkey(DESKTOP_HOTKEY) | RowKind::Toggle(DESKTOP_DOUBLE) => d.desktop_enabled,
+            RowKind::Time(DARK_TIME | LIGHT_TIME) => d.schedule_enabled,
+            RowKind::Choice(items)
+                if items
+                    .first()
+                    .is_some_and(|(id, _, _)| *id == ALS_SOURCE_WINDOWS) =>
+            {
+                d.als_enabled
+            }
+            RowKind::Time(ALS_POLL_SECS) => d.als_enabled,
+            RowKind::Time(ALS_YOCTO_URL) => d.als_enabled && d.als_yocto,
+            RowKind::Time(IDLE_SECONDS) | RowKind::Toggle(IDLE_FULLSCREEN | IDLE_MEDIA) => {
+                d.idle_enabled
+            }
+            RowKind::Time(TRAY_WHEEL_STEP) | RowKind::Toggle(TRAY_WHEEL_REVERSE) => {
+                d.tray_wheel_enabled
+            }
+            RowKind::Time(UDP_PORT | UDP_KEY) | RowKind::Toggle(UDP_ALLOW_LAN) => d.udp_enabled,
+            _ => true,
+        }
+    }
     fn page_rows(&self) -> Vec<Row> {
         let locale = self.locale.get();
         let rows = Self::rows(locale);
         let page = self.page.get();
-        let settings = match page {
+        let page_specific: Vec<Row> = match page {
             Page::Overview => rows
                 .into_iter()
                 .filter_map(|mut row| {
                     match row.kind {
-                        RowKind::Hotkey(HOTKEY | DESKTOP_HOTKEY)
-                        | RowKind::Toggle(DESKTOP_ENABLED | HOTKEY_DOUBLE | DESKTOP_DOUBLE) => {
-                            row.group = 0
-                        }
+                        RowKind::Hotkey(HOTKEY) => row.group = 0,
                         RowKind::Action(SCREENS) => {
                             row.group = 0;
                             row.title = tr(locale, "模拟熄屏范围", "Simulated dim scope");
@@ -1583,17 +1640,8 @@ impl Panel {
                                 "Choose displays controlled by simulated dimming",
                             );
                         }
-                        RowKind::Action(DISPLAY_VCP | DISPLAY_SDR) => {
-                            row.group = 13;
-                        }
-                        RowKind::Toggle(GAMMA_DIM_ENABLED) => {
-                            row.group = 13;
-                        }
-                        RowKind::Toggle(ALS_ENABLED) => {
-                            row.group = 5;
-                        }
                         RowKind::Action(PRESETS | REFRESH_DISPLAYS)
-                        | RowKind::Toggle(BRIGHTNESS_LINK | SCHEDULE | AUTOMATION_RULES) => {}
+                        | RowKind::Toggle(BRIGHTNESS_LINK) => row.group = 3,
                         _ => return None,
                     }
                     Some(row)
@@ -1601,7 +1649,14 @@ impl Panel {
                 .collect(),
             Page::Displays => rows
                 .into_iter()
-                .filter(|row| matches!(row.group, 3 | 13 | 14 | 15))
+                .filter(|row| {
+                    matches!(row.group, 3 | 13 | 14)
+                        && !matches!(row.kind, RowKind::Toggle(BRIGHTNESS_LINK))
+                })
+                .collect(),
+            Page::ScreenOff => rows
+                .into_iter()
+                .filter(|row| matches!(row.group, 15 | 4 | 17))
                 .collect(),
             Page::Triggers => rows
                 .into_iter()
@@ -1614,13 +1669,21 @@ impl Panel {
                 .collect(),
             Page::Automation => rows
                 .into_iter()
-                .filter(|row| matches!(row.group, 5 | 9 | 10))
+                .filter(|row| matches!(row.group, 5 | 18 | 9 | 10))
+                .collect(),
+            Page::Appearance => rows
+                .into_iter()
+                .filter(|row| matches!(row.group, 2 | 19 | 20))
                 .collect(),
             Page::Settings => rows
                 .into_iter()
-                .filter(|row| matches!(row.group, 2 | 4 | 16 | 7 | 11 | 12))
+                .filter(|row| matches!(row.group, 7 | 16 | 11 | 12))
                 .collect(),
         };
+        let settings: Vec<Row> = page_specific
+            .into_iter()
+            .filter(|row| self.row_visible(row))
+            .collect();
         if !page.has_brightness_controls() {
             return settings;
         }
@@ -1667,9 +1730,11 @@ impl Panel {
             (MEASURE, "检测", "Measure"),
             (NAV_OVERVIEW, "概览", "Overview"),
             (NAV_DISPLAYS, "显示器", "Displays"),
-            (NAV_TRIGGERS, "触发方式", "Triggers"),
+            (NAV_SCREEN_OFF, "一键熄屏", "Screen Off"),
+            (NAV_TRIGGERS, "快捷键与触发", "Triggers"),
             (NAV_AUTOMATION, "自动化", "Automation"),
-            (NAV_SETTINGS, "设置", "Settings"),
+            (NAV_APPEARANCE, "外观与托盘", "Appearance"),
+            (NAV_SETTINGS, "系统设置", "Settings"),
         ] {
             set_text(self.control(id), tr(locale, zh, en));
         }
@@ -1827,9 +1892,11 @@ impl Panel {
         for (id, title) in [
             (NAV_OVERVIEW, tr(locale, "概览", "Overview")),
             (NAV_DISPLAYS, tr(locale, "显示器", "Displays")),
-            (NAV_TRIGGERS, tr(locale, "触发方式", "Triggers")),
+            (NAV_SCREEN_OFF, tr(locale, "一键熄屏", "Screen Off")),
+            (NAV_TRIGGERS, tr(locale, "快捷键与触发", "Triggers")),
             (NAV_AUTOMATION, tr(locale, "自动化", "Automation")),
-            (NAV_SETTINGS, tr(locale, "设置", "Settings")),
+            (NAV_APPEARANCE, tr(locale, "外观与托盘", "Appearance")),
+            (NAV_SETTINGS, tr(locale, "系统设置", "Settings")),
         ] {
             self.make(
                 self.root.get(),
@@ -1867,9 +1934,16 @@ impl Panel {
             let nav_x = s(8);
             let nav_item_w = (nav_w - s(16)).max(s(36));
             let nav_item_h = s(38);
-            for (index, id) in [NAV_OVERVIEW, NAV_DISPLAYS, NAV_TRIGGERS, NAV_AUTOMATION]
-                .into_iter()
-                .enumerate()
+            for (index, id) in [
+                NAV_OVERVIEW,
+                NAV_DISPLAYS,
+                NAV_SCREEN_OFF,
+                NAV_TRIGGERS,
+                NAV_AUTOMATION,
+                NAV_APPEARANCE,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 roots.push((
                     self.control(id),
@@ -1879,7 +1953,7 @@ impl Panel {
                     nav_item_h,
                 ));
             }
-            let min_settings_y = s(FLUENT_TITLEBAR_H + 8) + 4 * s(42) + s(16);
+            let min_settings_y = s(FLUENT_TITLEBAR_H + 8) + 6 * s(42) + s(16);
             let settings_y = (cr.bottom - s(48)).max(min_settings_y);
             roots.push((
                 self.control(NAV_SETTINGS),
@@ -1889,12 +1963,14 @@ impl Panel {
                 nav_item_h,
             ));
         } else {
-            let nav_width = ((root_width - s(56)) / 5).max(s(90));
+            let nav_width = ((root_width - s(56)) / 7).max(s(72));
             for (index, id) in [
                 NAV_OVERVIEW,
                 NAV_DISPLAYS,
+                NAV_SCREEN_OFF,
                 NAV_TRIGGERS,
                 NAV_AUTOMATION,
+                NAV_APPEARANCE,
                 NAV_SETTINGS,
             ]
             .into_iter()
@@ -2018,49 +2094,52 @@ impl Panel {
         let group_titles: Vec<(usize, &str)> = match self.page.get() {
             Page::Overview => vec![
                 (3, l("显示器亮度", "Display brightness")),
-                (13, l("画质与扩展控制", "Picture & extended controls")),
-                (0, l("快捷触发", "Quick triggers")),
-                (5, l("自动化", "Automation")),
+                (0, l("快捷熄屏", "Quick screen-off")),
             ],
             Page::Displays => vec![
-                (
-                    3,
-                    l("逐屏亮度与校准", "Per-display brightness & calibration"),
-                ),
+                (3, l("显示器管理", "Display management")),
                 (
                     13,
                     l(
-                        "画质与外设控制（VCP / HDR）",
-                        "Picture & peripherals (VCP / HDR)",
+                        "画质与外设控制（HDR / VCP）",
+                        "Picture & peripherals (HDR / VCP)",
                     ),
                 ),
-                (
-                    14,
-                    l(
-                        "软件压暗与环境光（实验）",
-                        "Software dimming & ambient light (beta)",
-                    ),
-                ),
-                (15, l("熄屏屏幕策略", "Screen dimming policy")),
+                (14, l("软件压暗（实验）", "Software dimming (beta)")),
+            ],
+            Page::ScreenOff => vec![
+                (15, l("模拟熄屏策略", "Simulated screen-off")),
+                (4, l("熄屏与亮屏时序", "Dim & wake timing")),
+                (17, l("物理熄屏电源", "Physical monitor power")),
             ],
             Page::Triggers => vec![
-                (0, l("模拟熄屏 · 全局触发", "Simulated dim · Global")),
+                (0, l("模拟熄屏 · 全局热键", "Simulated dim · Global")),
                 (1, l("模拟熄屏 · 桌面触发", "Simulated dim · Desktop")),
-                (6, l("物理熄屏", "Physical power")),
-                (8, l("调光快捷键", "Brightness shortcuts")),
+                (6, l("物理熄屏热键", "Physical power hotkey")),
+                (8, l("亮度与属性快捷键", "Brightness & property shortcuts")),
             ],
             Page::Automation => vec![
                 (5, l("日程与亮度规则", "Schedules & rules")),
+                (
+                    18,
+                    l(
+                        "环境光自动调光（实验）",
+                        "Ambient light auto-brightness (beta)",
+                    ),
+                ),
                 (9, l("空闲压暗", "Idle dimming")),
-                (10, l("记住亮度", "Brightness restore")),
+                (10, l("亮度恢复", "Brightness restore")),
+            ],
+            Page::Appearance => vec![
+                (2, l("界面与主题", "Interface & theme")),
+                (19, l("托盘图标、浮层与提示", "Tray icon, flyout & OSD")),
+                (20, l("托盘滚轮调光", "Tray scroll dimming")),
             ],
             Page::Settings => vec![
-                (2, l("外观", "Appearance")),
-                (4, l("模拟熄屏 · 时序", "Simulated dim · Timing")),
-                (16, l("局域网 UDP 远程控制", "LAN UDP remote control")),
-                (7, l("启动与关闭", "Startup & close")),
+                (7, l("启动与后台", "Startup & background")),
+                (16, l("局域网 UDP 远程服务", "LAN UDP remote control")),
                 (11, l("迁移", "Migration")),
-                (12, l("更新与诊断", "Updates & diagnostics")),
+                (12, l("诊断与更新", "Diagnostics & updates")),
             ],
         };
         let base_row_h = if fluent { 60 } else { 48 };
@@ -2703,9 +2782,11 @@ impl Panel {
                 match self.page.get() {
                     Page::Overview => tr(locale, "概览", "Overview"),
                     Page::Displays => tr(locale, "显示器", "Displays"),
-                    Page::Triggers => tr(locale, "触发方式", "Triggers"),
+                    Page::ScreenOff => tr(locale, "一键熄屏", "Screen Off"),
+                    Page::Triggers => tr(locale, "快捷键与触发", "Triggers"),
                     Page::Automation => tr(locale, "自动化", "Automation"),
-                    Page::Settings => tr(locale, "设置", "Settings"),
+                    Page::Appearance => tr(locale, "外观与托盘", "Appearance & Tray"),
+                    Page::Settings => tr(locale, "系统设置", "Settings"),
                 },
                 fonts[2],
                 colors.ink,
@@ -2722,28 +2803,38 @@ impl Panel {
                 match self.page.get() {
                     Page::Overview => tr(
                         locale,
-                        "快速调整屏幕亮度、预设和触发方式",
-                        "Quickly adjust brightness, presets and triggers",
+                        "多屏实时调光、预设与快捷熄屏",
+                        "Live per-display brightness, presets and quick screen-off",
                     ),
                     Page::Displays => tr(
                         locale,
-                        "日常亮度、显示器能力和熄屏范围",
-                        "Daily brightness, display capabilities and dimming scope",
+                        "显示器管理、HDR 白级、DDC/CI 属性与软件压暗",
+                        "Display management, HDR white level, VCP controls and gamma dim",
+                    ),
+                    Page::ScreenOff => tr(
+                        locale,
+                        "模拟熄屏范围、时序策略与物理电源控制",
+                        "Simulated screen-off scope, timing and physical monitor power",
                     ),
                     Page::Triggers => tr(
                         locale,
-                        "模拟熄屏、物理熄屏和桌面触发",
-                        "Simulated dim, physical power and desktop triggers",
+                        "熄屏热键、桌面触发与亮度/属性快捷键",
+                        "Screen-off hotkeys, desktop trigger and brightness shortcuts",
                     ),
                     Page::Automation => tr(
                         locale,
-                        "定时、预设和自动调光规则",
-                        "Schedules, presets, idle dimming and app profiles",
+                        "定时规则、环境光调光、空闲压暗与亮度恢复",
+                        "Schedules, ambient light, idle dimming and brightness restore",
+                    ),
+                    Page::Appearance => tr(
+                        locale,
+                        "主题风格、托盘图标、浮层交互、滚轮与 OSD",
+                        "Themes, tray icon, flyout, tray scroll and brightness OSD",
                     ),
                     Page::Settings => tr(
                         locale,
-                        "界面、恢复策略、更新与诊断",
-                        "Appearance, timing, startup, updates and diagnostics",
+                        "开机行为、局域网 UDP、配置迁移、诊断与更新",
+                        "Startup, LAN UDP, migration, diagnostics and updates",
                     ),
                 },
                 fonts[1],
@@ -2985,6 +3076,7 @@ unsafe fn create_with_show(
         } else {
             Page::Overview
         }),
+        disclosure: Cell::new(DisclosureFlags::from_config(config)),
         display_readings: RefCell::new(vec![]),
         display_status: RefCell::new(
             tr(locale, "等待读取显示器…", "Waiting for display scan…").into(),
@@ -3214,8 +3306,10 @@ pub unsafe fn page_title(hwnd: HWND) -> Option<&'static str> {
     data(hwnd).map(|p| match p.page.get() {
         Page::Overview => "overview",
         Page::Displays => "displays",
+        Page::ScreenOff => "screen_off",
         Page::Triggers => "triggers",
         Page::Automation => "automation",
+        Page::Appearance => "appearance",
         Page::Settings => "settings",
     })
 }
@@ -3493,7 +3587,20 @@ pub unsafe fn sync(hwnd: HWND, cfg: &Config, force: bool) {
         SendMessageW(slider, TBM_SETPOS, WPARAM(1), LPARAM(cfg.delay_ms as isize));
         p.invalidate_window(slider);
     }
+    let disclosure_changed = p.disclosure.replace(DisclosureFlags::from_config(cfg))
+        != DisclosureFlags::from_config(cfg);
     p.syncing.set(false);
+    if disclosure_changed && p.ready.get() {
+        let switching = p.switching.replace(true);
+        p.layout();
+        let _ = RedrawWindow(
+            p.root.get(),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW,
+        );
+        p.switching.set(switching);
+    }
 }
 pub unsafe fn is_edit(hwnd: HWND, target: HWND) -> bool {
     let id = GetDlgCtrlID(target);
@@ -4464,9 +4571,12 @@ unsafe fn group_icon(dc: HDC, group_id: usize, x: i32, y: i32, size: i32, color:
         11 => FluentIcon::Import,
         12 => FluentIcon::Shield,
         13 => FluentIcon::PictureSliders,
-        14 => FluentIcon::SparkleSensor,
+        14 | 18 => FluentIcon::SparkleSensor,
         15 => FluentIcon::Moon,
         16 => FluentIcon::Network,
+        17 => FluentIcon::Power,
+        19 => FluentIcon::Display,
+        20 => FluentIcon::DesktopMouse,
         _ => FluentIcon::Settings,
     };
     let cx = x as f32 + size as f32 * 0.5;
@@ -4649,6 +4759,7 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             | BRIGHTNESS_LINK
             | BRIGHTNESS_CYCLE_MODE
             | TRAY_INLINE_CONTROLS
+            | HDR_AUTO_SDR
             | GAMMA_DIM_ENABLED
             | ALS_ENABLED
             | UDP_ENABLED
@@ -4665,7 +4776,13 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
     let caption = matches!(control_id, ABOUT | MINIMIZE | MAXIMIZE | CLOSE);
     let is_nav = matches!(
         control_id,
-        NAV_OVERVIEW | NAV_DISPLAYS | NAV_TRIGGERS | NAV_AUTOMATION | NAV_SETTINGS
+        NAV_OVERVIEW
+            | NAV_DISPLAYS
+            | NAV_SCREEN_OFF
+            | NAV_TRIGGERS
+            | NAV_AUTOMATION
+            | NAV_APPEARANCE
+            | NAV_SETTINGS
     );
     let in_body = GetParent(h).ok() == Some(p.body.get());
     if !in_body {
@@ -4703,8 +4820,10 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             (p.page.get(), control_id),
             (Page::Overview, NAV_OVERVIEW)
                 | (Page::Displays, NAV_DISPLAYS)
+                | (Page::ScreenOff, NAV_SCREEN_OFF)
                 | (Page::Triggers, NAV_TRIGGERS)
                 | (Page::Automation, NAV_AUTOMATION)
+                | (Page::Appearance, NAV_APPEARANCE)
                 | (Page::Settings, NAV_SETTINGS)
         );
         if fluent {
@@ -4742,8 +4861,10 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             let nav_icon = match control_id {
                 NAV_OVERVIEW => FluentIcon::NavOverview,
                 NAV_DISPLAYS => FluentIcon::Display,
+                NAV_SCREEN_OFF => FluentIcon::Moon,
                 NAV_TRIGGERS => FluentIcon::Keyboard,
                 NAV_AUTOMATION => FluentIcon::Automation,
+                NAV_APPEARANCE => FluentIcon::Palette,
                 _ => FluentIcon::Settings,
             };
             let icon_color = if active { colors.accent } else { colors.ink };
@@ -5475,6 +5596,113 @@ mod tests {
             set_text(edit, "64");
             assert_eq!(text(edit), "64");
             assert_eq!(GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+        }
+    }
+
+    #[test]
+    fn plan_a_six_plus_one_pages_and_conditional_disclosure_work_cleanly() {
+        use super::*;
+        struct WindowGuard(HWND);
+        impl Drop for WindowGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            };
+            assert!(InitCommonControlsEx(&icc).as_bool());
+
+            let mut cfg = Config::default();
+            let panel_hwnd = create_with_show(HWND::default(), &cfg, true, false, false)
+                .expect("create hidden test panel");
+            let _guard = WindowGuard(panel_hwnd);
+
+            let is_vis = |id: i32| {
+                let h = control(panel_hwnd, id);
+                !h.0.is_null() && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE.0) != 0
+            };
+
+            set_page(panel_hwnd, Page::ScreenOff);
+            assert_eq!(page_title(panel_hwnd), Some("screen_off"));
+            assert!(is_vis(SCREENS));
+            assert!(is_vis(PHYSICAL_SCREENS));
+            assert!(is_vis(BLACK));
+            assert!(!is_vis(DELAY), "DELAY stays folded in Ready restore mode");
+
+            cfg.restore_mode = RestoreMode::Delay;
+            sync(panel_hwnd, &cfg, false);
+            assert!(is_vis(DELAY), "DELAY reveals when switching to Fixed Delay");
+
+            set_page(panel_hwnd, Page::Automation);
+            assert!(is_vis(ALS_ENABLED));
+            assert!(!is_vis(ALS_POLL_SECS));
+            assert!(!is_vis(DARK_TIME));
+            assert!(!is_vis(IDLE_SECONDS));
+
+            cfg.ambient_light.enabled = true;
+            cfg.schedule_enabled = true;
+            cfg.idle.enabled = true;
+            sync(panel_hwnd, &cfg, false);
+            assert!(is_vis(ALS_POLL_SECS));
+            assert!(is_vis(DARK_TIME));
+            assert!(is_vis(IDLE_SECONDS));
+
+            set_page(panel_hwnd, Page::Appearance);
+            assert_eq!(page_title(panel_hwnd), Some("appearance"));
+            assert!(is_vis(THEME_SYSTEM));
+            assert!(is_vis(TRAY_INLINE_CONTROLS));
+            assert!(is_vis(BRIGHTNESS_OSD));
+            assert!(is_vis(TRAY_WHEEL));
+            assert!(!is_vis(TRAY_WHEEL_STEP));
+
+            cfg.tray_wheel_enabled = true;
+            sync(panel_hwnd, &cfg, false);
+            assert!(is_vis(TRAY_WHEEL_STEP));
+
+            set_page(panel_hwnd, Page::Settings);
+            assert!(is_vis(UDP_ENABLED));
+            assert!(!is_vis(UDP_PORT));
+            cfg.udp_server.enabled = true;
+            sync(panel_hwnd, &cfg, false);
+            assert!(is_vis(UDP_PORT));
+
+            set_page(panel_hwnd, Page::Displays);
+            assert!(is_vis(HDR_AUTO_SDR));
+            assert!(is_vis(GAMMA_DIM_ENABLED));
+            assert!(!is_vis(GAMMA_DIM_PERCENT));
+            cfg.gamma_dim.enabled = true;
+            sync(panel_hwnd, &cfg, false);
+            assert!(is_vis(GAMMA_DIM_PERCENT));
+
+            set_page(panel_hwnd, Page::Triggers);
+            assert_eq!(text(control(panel_hwnd, HOTKEY)), "Ctrl + Alt + S");
+            assert_eq!(text(control(panel_hwnd, PHYSICAL_HOTKEY)), "Ctrl + Alt + D");
+            assert_eq!(
+                SendMessageW(
+                    control(panel_hwnd, HOTKEY_DOUBLE),
+                    BM_GETCHECK,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .0,
+                1
+            );
+            assert_eq!(
+                SendMessageW(
+                    control(panel_hwnd, PHYSICAL_DOUBLE),
+                    BM_GETCHECK,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .0,
+                1
+            );
         }
     }
 }

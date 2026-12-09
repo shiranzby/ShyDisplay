@@ -5390,13 +5390,21 @@ unsafe fn panel_command(wparam: WPARAM, source: HWND) {
     }
     if matches!(
         id,
-        p::NAV_OVERVIEW | p::NAV_DISPLAYS | p::NAV_TRIGGERS | p::NAV_AUTOMATION | p::NAV_SETTINGS
+        p::NAV_OVERVIEW
+            | p::NAV_DISPLAYS
+            | p::NAV_SCREEN_OFF
+            | p::NAV_TRIGGERS
+            | p::NAV_AUTOMATION
+            | p::NAV_APPEARANCE
+            | p::NAV_SETTINGS
     ) {
         let page = match id {
             p::NAV_OVERVIEW => p::Page::Overview,
             p::NAV_DISPLAYS => p::Page::Displays,
+            p::NAV_SCREEN_OFF => p::Page::ScreenOff,
             p::NAV_TRIGGERS => p::Page::Triggers,
             p::NAV_AUTOMATION => p::Page::Automation,
+            p::NAV_APPEARANCE => p::Page::Appearance,
             _ => p::Page::Settings,
         };
         let settings = state(|s| {
