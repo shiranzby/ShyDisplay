@@ -675,6 +675,31 @@ unsafe fn combo_selection(hwnd: HWND, id: i32) -> Option<usize> {
     usize::try_from(index).ok()
 }
 
+unsafe fn combo_matches(hwnd: HWND, labels: &[String]) -> bool {
+    let count = SendMessageW(hwnd, CB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
+    if count < 0 || count as usize != labels.len() {
+        return false;
+    }
+    for (index, expected) in labels.iter().enumerate() {
+        let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, WPARAM(index), LPARAM(0)).0;
+        if len < 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = SendMessageW(
+            hwnd,
+            CB_GETLBTEXT,
+            WPARAM(index),
+            LPARAM(buf.as_mut_ptr() as isize),
+        )
+        .0;
+        if got < 0 || String::from_utf16_lossy(&buf[..got as usize]) != *expected {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe fn fill_combo(hwnd: HWND, labels: impl Iterator<Item = String>, selected: Option<usize>) {
     SendMessageW(hwnd, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
     for label in labels {
@@ -775,8 +800,9 @@ unsafe fn render(hwnd: HWND, state: &Editor, selection_change: Option<i32>) {
         )
     };
     let busy = state.pending.borrow().is_some();
-    if selection_change.is_none() {
-        fill_combo(control(hwnd, PRESETS), labels.into_iter(), active);
+    let presets_combo = control(hwnd, PRESETS);
+    if selection_change.is_none() || !combo_matches(presets_combo, &labels) {
+        fill_combo(presets_combo, labels.into_iter(), active);
     }
     if selection_change != Some(DISPLAYS) {
         fill_combo(
@@ -1097,8 +1123,8 @@ unsafe fn close(hwnd: HWND, state: &Editor) {
         let _ = EnableWindow(state.owner, true);
     }
     let _ = DestroyWindow(hwnd);
-    if restore && IsChild(state.owner, state.focus).as_bool() {
-        let _ = SetFocus(state.focus);
+    if restore {
+        editor_ui::restore_owner(state.owner, state.focus, true);
     }
 }
 
@@ -1116,8 +1142,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.closing.set(true);
             let _ = KillTimer(hwnd, TIMER_IO);
             app::preset_editor_closed(hwnd);
-            if state.modal.replace(false) && IsWindow(state.owner).as_bool() {
-                let _ = EnableWindow(state.owner, true);
+            if state.modal.replace(false) {
+                editor_ui::restore_owner(state.owner, state.focus, true);
             }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1164,7 +1190,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 (NEW, BN_CLICKED) => new_preset(hwnd, &state),
                 (REMOVE, BN_CLICKED) => save_or_delete(hwnd, &state, true),
                 (id, BN_CLICKED) if id == IDOK.0 => save_or_delete(hwnd, &state, false),
-                (id, _) if id == IDCANCEL.0 => close(hwnd, &state),
+                (id, notification)
+                    if id == IDCANCEL.0 && (notification == 0 || notification == BN_CLICKED) =>
+                {
+                    close(hwnd, &state)
+                }
                 _ => {}
             }
         }

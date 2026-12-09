@@ -1,5 +1,7 @@
 //! Settings migration. The window owns the preview and explicit display bindings.
-use crate::{app, display_identify::windows_screen_number, panel, theme::Palette, win::*};
+use crate::{
+    app, display_identify::windows_screen_number, editor_ui, panel, theme::Palette, win::*,
+};
 use sog::{
     import::{ImportPreview, ImportSource},
     native::DisplayInfo,
@@ -74,6 +76,7 @@ struct Editor {
     loading: Cell<bool>,
     applying: Cell<bool>,
     stale: Cell<bool>,
+    activate: bool,
     modal: Cell<bool>,
     closing: Cell<bool>,
 }
@@ -200,6 +203,7 @@ pub(crate) unsafe fn show(
         loading: Cell::new(false),
         applying: Cell::new(false),
         stale: Cell::new(false),
+        activate: !test,
         modal: Cell::new(false),
         closing: Cell::new(false),
     });
@@ -696,8 +700,8 @@ unsafe fn close(hwnd: HWND, editor: &Editor) {
         let _ = EnableWindow(editor.owner, true);
     }
     let _ = DestroyWindow(hwnd);
-    if restore && IsWindow(editor.focus).as_bool() {
-        let _ = SetFocus(editor.focus);
+    if restore {
+        editor_ui::restore_owner(editor.owner, editor.focus, editor.activate);
     }
 }
 
@@ -719,11 +723,8 @@ unsafe extern "system" fn proc(
             let editor = Rc::from_raw(ptr);
             editor.closing.set(true);
             app::twinkle_import_closed(hwnd);
-            if editor.modal.replace(false) && IsWindow(editor.owner).as_bool() {
-                let _ = EnableWindow(editor.owner, true);
-                if IsWindow(editor.focus).as_bool() {
-                    let _ = SetFocus(editor.focus);
-                }
+            if editor.modal.replace(false) {
+                editor_ui::restore_owner(editor.owner, editor.focus, editor.activate);
             }
         }
         return DefWindowProcW(hwnd, message, wparam, lparam);

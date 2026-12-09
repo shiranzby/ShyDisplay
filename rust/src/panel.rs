@@ -652,6 +652,13 @@ impl Panel {
             }
         }
     }
+    fn control_theme_name(&self) -> PCWSTR {
+        if self.colors.get().dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        }
+    }
     unsafe fn window_theme(&self) {
         let colors = self.colors.get();
         let dark = BOOL::from(colors.dark);
@@ -672,11 +679,7 @@ impl Panel {
             (&border_color as *const COLORREF).cast(),
             size_of::<COLORREF>() as u32,
         );
-        let name = if colors.dark {
-            w!("DarkMode_Explorer")
-        } else {
-            w!("Explorer")
-        };
+        let name = self.control_theme_name();
         let _ = SetWindowTheme(self.body.get(), name, PCWSTR::null());
         let controls = self.controls.borrow().clone();
         for (_, h) in controls {
@@ -722,11 +725,23 @@ impl Panel {
         text: &str,
         style: u32,
     ) -> Result<HWND, String> {
+        self.make_control(parent, id, class, text, style, true)
+    }
+    unsafe fn make_control(
+        &self,
+        parent: HWND,
+        id: i32,
+        class: PCWSTR,
+        text: &str,
+        style: u32,
+        visible: bool,
+    ) -> Result<HWND, String> {
+        let visibility = if visible { WS_VISIBLE.0 } else { 0 };
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
             PCWSTR(wide(text).as_ptr()),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | style),
+            WINDOW_STYLE(WS_CHILD.0 | visibility | WS_TABSTOP.0 | style),
             0,
             0,
             10,
@@ -739,7 +754,7 @@ impl Panel {
         .map_err(|e| format!("创建控件 {id} 失败：{e}"))?;
         let body_font = self.fonts.borrow()[0];
         SendMessageW(h, WM_SETFONT, WPARAM(body_font.0 as usize), LPARAM(0));
-        let _ = SetWindowTheme(h, w!("Explorer"), PCWSTR::null());
+        let _ = SetWindowTheme(h, self.control_theme_name(), PCWSTR::null());
         self.controls.borrow_mut().push((id, h));
         let _ = SetWindowSubclass(h, Some(widget_proc), 2, self.root.get().0 as usize);
         Ok(h)
@@ -2892,6 +2907,16 @@ pub unsafe fn create(
     test_mode: bool,
     system_dark: bool,
 ) -> Result<HWND, String> {
+    create_with_show(owner, config, test_mode, system_dark, true)
+}
+
+unsafe fn create_with_show(
+    owner: HWND,
+    config: &Config,
+    test_mode: bool,
+    system_dark: bool,
+    show: bool,
+) -> Result<HWND, String> {
     let target = test_workarea(test_mode)?;
     let initial = target.map(|area| {
         rect(
@@ -3040,6 +3065,11 @@ pub unsafe fn create(
         let height = p
             .scale(preferred_h)
             .min((work_h - p.scale(48)).max(work_h.min(p.scale(400))));
+        let pos_flags = if show {
+            SWP_NOZORDER | SWP_FRAMECHANGED
+        } else {
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        };
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -3047,7 +3077,7 @@ pub unsafe fn create(
             work.top + (work_h - height) / 2,
             width,
             height,
-            SWP_NOZORDER | SWP_FRAMECHANGED,
+            pos_flags,
         );
         p.layout();
         Ok(())
@@ -3056,20 +3086,22 @@ pub unsafe fn create(
         let _ = DestroyWindow(hwnd);
         return Err(error);
     }
-    let _ = ShowWindow(
-        hwnd,
-        if target.is_some() {
-            SW_SHOWNOACTIVATE
-        } else {
-            SW_SHOW
-        },
-    );
-    let _ = RedrawWindow(
-        hwnd,
-        None,
-        None,
-        RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
-    );
+    if show {
+        let _ = ShowWindow(
+            hwnd,
+            if target.is_some() {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_SHOW
+            },
+        );
+        let _ = RedrawWindow(
+            hwnd,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
     Ok(hwnd)
 }
 pub unsafe fn control(hwnd: HWND, id: i32) -> HWND {
@@ -3556,19 +3588,21 @@ pub unsafe fn set_display_readings(
         };
         let (slider_id, edit_id) = display_control(index);
         let (slider, edit) = if rebuild {
-            let slider = p.make(
+            let slider = p.make_control(
                 p.body.get(),
                 slider_id,
                 TRACKBAR_CLASSW,
                 &reading.name,
                 TBS_HORZ | TBS_NOTICKS | TBS_FIXEDLENGTH,
+                false,
             );
-            let edit = p.make(
+            let edit = p.make_control(
                 p.body.get(),
                 edit_id,
                 w!("EDIT"),
                 "",
                 (ES_CENTER | ES_NUMBER) as u32,
+                false,
             );
             match (slider, edit) {
                 (Ok(slider), Ok(edit)) => {
@@ -4050,6 +4084,19 @@ unsafe extern "system" fn root_proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) 
             let _ = PostMessageW(p.owner, app::WM_PANEL, WPARAM(MINIMIZE as usize), LPARAM(0));
             LRESULT(0)
         }
+        WM_ENABLE => {
+            if wparam.0 != 0 && p.ready.get() {
+                let switching = p.switching.replace(true);
+                let _ = RedrawWindow(
+                    h,
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW,
+                );
+                p.switching.set(switching);
+            }
+            DefWindowProcW(h, m, wparam, l)
+        }
         WM_ACTIVATE => {
             let margins = MARGINS {
                 cxLeftWidth: 1,
@@ -4060,6 +4107,8 @@ unsafe extern "system" fn root_proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) 
             let _ = DwmExtendFrameIntoClientArea(h, &margins);
             if wparam.0 & 0xffff == WA_INACTIVE as usize {
                 let _ = PostMessageW(p.owner, app::WM_CANCEL_CAPTURE, WPARAM(0), LPARAM(0));
+            } else if p.ready.get() {
+                let _ = RedrawWindow(h, None, None, RDW_INVALIDATE | RDW_NOCHILDREN);
             }
             DefWindowProcW(h, m, wparam, l)
         }
@@ -4112,6 +4161,7 @@ unsafe extern "system" fn body_proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) 
             }
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_PRINTCLIENT => LRESULT(0),
         WM_PAINT => {
             validate_surface(p, h);
             LRESULT(0)
@@ -5055,12 +5105,23 @@ unsafe extern "system" fn widget_proc(
     };
     let control_id = GetDlgCtrlID(h);
     let edit = edit_control(control_id);
+    let visible = IsWindowVisible(h).as_bool();
     if (!edit || !p.edit_uses_native_paint(h)) && m == WM_PAINT {
         validate_surface(p, h);
         return LRESULT(0);
     }
     if (!edit || !p.edit_uses_native_paint(h)) && m == WM_ERASEBKGND {
         return LRESULT(1);
+    }
+    if !edit && m == WM_PRINTCLIENT {
+        return LRESULT(0);
+    }
+    if (!edit || !p.edit_uses_native_paint(h)) && m == WM_UPDATEUISTATE {
+        let result = DefWindowProcW(h, m, wparam, l);
+        if visible {
+            p.invalidate_window(h);
+        }
+        return result;
     }
     if edit && m == WM_ERASEBKGND {
         let dc = HDC(wparam.0 as *mut _);
@@ -5090,10 +5151,15 @@ unsafe extern "system" fn widget_proc(
         // BUTTON/STATIC WM_SETTEXT can erase through GetDC before custom draw.
         // The base window stores the caption; presentation belongs to the root.
         let result = DefWindowProcW(h, m, wparam, l);
-        p.invalidate_window(h);
+        if visible {
+            p.invalidate_window(h);
+        }
         return result;
     }
     if edit && !p.edit_uses_native_paint(h) && m == WM_SETTEXT {
+        if !visible {
+            return DefSubclassProc(h, m, wparam, l);
+        }
         // Silence native EDIT direct GetDC repaints when updating brightness
         // percentages from tray drags while unfocused; root paints atomically.
         SendMessageW(h, WM_SETREDRAW, WPARAM(0), LPARAM(0));
@@ -5160,19 +5226,21 @@ unsafe extern "system" fn widget_proc(
             return LRESULT(0);
         }
         let result = DefSubclassProc(h, m, wparam, l);
-        if matches!(
-            m,
-            TBM_SETPOS
-                | WM_SETFOCUS
-                | WM_KILLFOCUS
-                | WM_MOUSEMOVE
-                | WM_MOUSELEAVE
-                | WM_LBUTTONDOWN
-                | WM_LBUTTONUP
-                | WM_KEYDOWN
-                | WM_KEYUP
-                | WM_ENABLE
-        ) {
+        if visible
+            && matches!(
+                m,
+                TBM_SETPOS
+                    | WM_SETFOCUS
+                    | WM_KILLFOCUS
+                    | WM_MOUSEMOVE
+                    | WM_MOUSELEAVE
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_KEYDOWN
+                    | WM_KEYUP
+                    | WM_ENABLE
+            )
+        {
             p.invalidate_window(h);
         }
         return result;
@@ -5228,22 +5296,25 @@ unsafe extern "system" fn widget_proc(
         let _ = TrackMouseEvent(&mut tracking);
     }
     let result = DefSubclassProc(h, m, wparam, l);
-    if matches!(
-        m,
-        WM_SETFOCUS
-            | WM_KILLFOCUS
-            | WM_SETTEXT
-            | BM_SETSTATE
-            | BM_SETSTYLE
-            | WM_MOUSEMOVE
-            | WM_MOUSELEAVE
-            | WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | WM_KEYDOWN
-            | WM_KEYUP
-            | BM_SETCHECK
-            | WM_ENABLE
-    ) {
+    if visible
+        && matches!(
+            m,
+            WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_SETTEXT
+                | WM_UPDATEUISTATE
+                | BM_SETSTATE
+                | BM_SETSTYLE
+                | WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_KEYDOWN
+                | WM_KEYUP
+                | BM_SETCHECK
+                | WM_ENABLE
+        )
+    {
         p.invalidate_window(h);
     }
     result
@@ -5251,8 +5322,20 @@ unsafe extern "system" fn widget_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::trackbar_click_value;
-    use crate::win::rect;
+    use super::{
+        control, create_with_show, display_control, set_display_readings, set_page,
+        trackbar_click_value, DisplayReading, Page, DELAY,
+    };
+    use crate::win::{rect, set_text, text};
+    use sog::config::Config;
+    use std::mem::size_of;
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::{
+            Controls::{InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX},
+            WindowsAndMessaging::{DestroyWindow, GetWindowLongW, GWL_STYLE, WS_VISIBLE},
+        },
+    };
 
     #[test]
     fn channel_click_maps_endpoints_and_midpoint() {
@@ -5294,5 +5377,93 @@ mod tests {
         assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(values.first().copied(), Some(Some(20)));
         assert_eq!(values.last().copied(), Some(Some(80)));
+    }
+
+    #[test]
+    fn hidden_edit_wm_settext_does_not_flip_ws_visible() {
+        struct WindowGuard(HWND);
+        impl Drop for WindowGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            };
+            assert!(InitCommonControlsEx(&icc).as_bool());
+
+            let panel_hwnd =
+                create_with_show(HWND::default(), &Config::default(), true, false, false)
+                    .expect("create hidden test panel");
+            let _guard = WindowGuard(panel_hwnd);
+
+            set_page(panel_hwnd, Page::Automation);
+            let readings = vec![DisplayReading {
+                name: "Test Display".into(),
+                detail: "DDC/CI".into(),
+                device_id: Some("sim-external".into()),
+                percent: Some(50),
+            }];
+            set_display_readings(panel_hwnd, readings.clone(), "", true);
+
+            let (slider_id, edit_id) = display_control(0);
+            let slider = control(panel_hwnd, slider_id);
+            let edit = control(panel_hwnd, edit_id);
+            assert!(!slider.0.is_null());
+            assert!(!edit.0.is_null());
+            assert_eq!(
+                GetWindowLongW(slider, GWL_STYLE) as u32 & WS_VISIBLE.0,
+                0,
+                "display slider created on inactive page must stay hidden"
+            );
+            assert_eq!(
+                GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0,
+                0,
+                "display edit created on inactive page must stay hidden"
+            );
+            assert_eq!(text(edit), "50");
+
+            // Background brightness update while on Automation updates text without showing the EDIT.
+            let mut updated = readings;
+            updated[0].percent = Some(88);
+            set_display_readings(panel_hwnd, updated, "", true);
+            assert_eq!(text(edit), "88");
+            assert_eq!(
+                GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0,
+                0,
+                "WM_SETTEXT on hidden display EDIT must not set WS_VISIBLE"
+            );
+
+            // Updating another hidden page's EDIT also preserves hidden visibility.
+            let delay_edit = control(panel_hwnd, DELAY);
+            assert_eq!(
+                GetWindowLongW(delay_edit, GWL_STYLE) as u32 & WS_VISIBLE.0,
+                0
+            );
+            set_text(delay_edit, "250");
+            assert_eq!(text(delay_edit), "250");
+            assert_eq!(
+                GetWindowLongW(delay_edit, GWL_STYLE) as u32 & WS_VISIBLE.0,
+                0,
+                "WM_SETTEXT on hidden DELAY EDIT must not set WS_VISIBLE"
+            );
+
+            // Switching to Overview reveals the display controls with their updated value.
+            set_page(panel_hwnd, Page::Overview);
+            assert_ne!(GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+            assert_eq!(text(edit), "88");
+
+            // Switching back to Automation hides the edit again and subsequent updates stay hidden.
+            set_page(panel_hwnd, Page::Automation);
+            assert_eq!(GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+            set_text(edit, "64");
+            assert_eq!(text(edit), "64");
+            assert_eq!(GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+        }
     }
 }

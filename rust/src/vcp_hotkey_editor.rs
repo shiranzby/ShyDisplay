@@ -1,4 +1,4 @@
-use crate::{app, panel, theme::Palette, win::*};
+use crate::{app, editor_ui, panel, theme::Palette, win::*};
 use sog::{
     config::{valid_display_id, Config, Hotkey, VcpHotkey},
     native::DisplayInfo,
@@ -1037,16 +1037,13 @@ unsafe fn close(hwnd: HWND, state: &Editor) {
         return;
     }
     state.capturing.set(false);
-    let restore_focus = enable_owner(state);
+    let activate = GetForegroundWindow() == hwnd;
+    let restore = enable_owner(state);
     if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == std::ptr::from_ref(state) as isize {
         let _ = DestroyWindow(hwnd);
     }
-    if restore_focus
-        && GetForegroundWindow() == state.owner
-        && IsChild(state.owner, state.focus).as_bool()
-        && IsWindowEnabled(state.focus).as_bool()
-    {
-        let _ = SetFocus(state.focus);
+    if restore {
+        editor_ui::restore_owner(state.owner, state.focus, activate);
     }
 }
 
@@ -1104,7 +1101,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.closing.set(true);
             state.capturing.set(false);
             app::vcp_hotkey_editor_closed(hwnd);
-            enable_owner(&state);
+            if state.modal.replace(false) {
+                editor_ui::restore_owner(state.owner, state.focus, false);
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }

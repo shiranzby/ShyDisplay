@@ -30,7 +30,7 @@ use windows::{
         Graphics::Gdi::*,
         UI::{
             Controls::{SetWindowTheme, EM_SETSEL, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW},
-            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -95,6 +95,7 @@ const SOLAR_EVENTS: [(SolarEvent, &str); 8] = [
 
 struct Editor {
     owner: HWND,
+    focus: HWND,
     dir: PathBuf,
     colors: Palette,
     brush: HBRUSH,
@@ -238,6 +239,7 @@ pub unsafe fn show(
     .ok_or("当前显示区域过小，无法打开自动化规则。")?;
     let data = Rc::new(Editor {
         owner,
+        focus: GetFocus(),
         dir,
         colors,
         brush: CreateSolidBrush(colors.bg),
@@ -1645,8 +1647,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, lparam: LPARAM) 
             p.closing.set(true);
             let _ = KillTimer(h, TIMER_SAVE);
             app::automation_editor_closed(h);
-            if p.modal.replace(false) && IsWindow(p.owner).as_bool() {
-                let _ = EnableWindow(p.owner, true);
+            if p.modal.replace(false) {
+                editor_ui::restore_owner(p.owner, p.focus, p.activate);
             }
         }
         return DefWindowProcW(h, m, wparam, lparam);
@@ -1815,14 +1817,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, lparam: LPARAM) 
                 return LRESULT(0);
             }
             let owner = p.owner;
+            let focus = p.focus;
             let activate = p.activate;
             let restore = p.modal.replace(false);
             if restore && IsWindow(owner).as_bool() {
                 let _ = EnableWindow(owner, true);
             }
             let _ = DestroyWindow(h);
-            if activate && IsWindowVisible(owner).as_bool() {
-                let _ = SetForegroundWindow(owner);
+            if restore {
+                editor_ui::restore_owner(owner, focus, activate);
             }
             LRESULT(0)
         }

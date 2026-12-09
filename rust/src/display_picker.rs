@@ -1,5 +1,5 @@
 //! Themed display selection. Enumeration is supplied by the caller and is read-only.
-use crate::{display_identify::windows_screen_number, theme::Palette, win::*};
+use crate::{display_identify::windows_screen_number, editor_ui, theme::Palette, win::*};
 use sog::native::DisplayInfo;
 use std::{
     cell::{Cell, RefCell},
@@ -111,15 +111,12 @@ pub unsafe fn close(h: HWND) {
         if p.closing.replace(true) {
             return;
         }
-        let restore_focus = enable_owner(&p);
+        let restore = enable_owner(&p);
         if IsWindow(h).as_bool() {
             let _ = DestroyWindow(h);
         }
-        if p.activate && restore_focus && IsWindowVisible(p.owner).as_bool() {
-            let _ = SetForegroundWindow(p.owner);
-            if IsWindow(p.previous_focus).as_bool() {
-                let _ = SetFocus(p.previous_focus);
-            }
+        if restore {
+            editor_ui::restore_owner(p.owner, p.previous_focus, p.activate);
         }
     } else if IsWindow(h).as_bool() {
         let _ = DestroyWindow(h);
@@ -529,7 +526,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
         if !ptr.is_null() {
             let p = Rc::from_raw(ptr);
             p.closing.set(true);
-            let _ = enable_owner(&p);
+            if p.modal.replace(false) {
+                editor_ui::restore_owner(p.owner, p.previous_focus, p.activate);
+            }
             let _ = PostMessageW(p.callback, p.message, WPARAM(1), LPARAM(h.0 as isize));
         }
         return DefWindowProcW(h, m, wparam, l);

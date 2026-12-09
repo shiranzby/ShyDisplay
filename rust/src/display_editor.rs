@@ -904,8 +904,8 @@ unsafe fn close(hwnd: HWND, p: &Editor) {
         let _ = EnableWindow(p.owner, true);
     }
     let _ = DestroyWindow(hwnd);
-    if restore && IsWindow(p.focus).as_bool() {
-        let _ = SetFocus(p.focus);
+    if restore {
+        editor_ui::restore_owner(p.owner, p.focus, true);
     }
 }
 
@@ -922,11 +922,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let p = Rc::from_raw(ptr);
             p.closing.set(true);
             app::display_editor_closed(hwnd);
-            if p.modal.replace(false) && IsWindow(p.owner).as_bool() {
-                let _ = EnableWindow(p.owner, true);
-                if IsWindow(p.focus).as_bool() {
-                    let _ = SetFocus(p.focus);
-                }
+            if p.modal.replace(false) {
+                editor_ui::restore_owner(p.owner, p.focus, true);
             }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);

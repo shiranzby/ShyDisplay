@@ -455,16 +455,13 @@ unsafe fn close(hwnd: HWND, state: &Editor) {
         return;
     }
     state.request.set(None);
-    let restore_focus = enable_owner(state);
+    let activate = GetForegroundWindow() == hwnd;
+    let restore = enable_owner(state);
     if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == std::ptr::from_ref(state) as isize {
         let _ = DestroyWindow(hwnd);
     }
-    if restore_focus
-        && GetForegroundWindow() == state.owner
-        && IsChild(state.owner, state.owner_focus).as_bool()
-        && IsWindowEnabled(state.owner_focus).as_bool()
-    {
-        let _ = SetFocus(state.owner_focus);
+    if restore {
+        editor_ui::restore_owner(state.owner, state.owner_focus, activate);
     }
 }
 
@@ -482,7 +479,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.closing.set(true);
             state.request.set(None);
             app::sdr_editor_closed(hwnd);
-            enable_owner(&state);
+            if state.modal.replace(false) {
+                editor_ui::restore_owner(state.owner, state.owner_focus, false);
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }

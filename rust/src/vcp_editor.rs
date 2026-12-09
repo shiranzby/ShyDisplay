@@ -965,17 +965,14 @@ unsafe fn close(hwnd: HWND, state: &Editor) {
     state.request.set(None);
     state.update.replace(None);
 
+    let activate = GetForegroundWindow() == hwnd;
     // Enable the owner first so Windows can transfer activation to it.
-    let restore_focus = enable_owner(state);
+    let restore = enable_owner(state);
     if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == std::ptr::from_ref(state) as isize {
         let _ = DestroyWindow(hwnd);
     }
-    if restore_focus
-        && GetForegroundWindow() == state.owner
-        && IsChild(state.owner, state.focus).as_bool()
-        && IsWindowEnabled(state.focus).as_bool()
-    {
-        let _ = SetFocus(state.focus);
+    if restore {
+        editor_ui::restore_owner(state.owner, state.focus, activate);
     }
 }
 
@@ -994,7 +991,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.request.set(None);
             state.update.replace(None);
             app::vcp_editor_closed(hwnd);
-            enable_owner(&state);
+            if state.modal.replace(false) {
+                editor_ui::restore_owner(state.owner, state.focus, false);
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }

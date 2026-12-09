@@ -1,5 +1,5 @@
 //! Native read-only dialog for per-display capability diagnostics and JSON export.
-use crate::{app, panel, theme::Palette, win::*};
+use crate::{app, editor_ui, panel, theme::Palette, win::*};
 use sog::{
     config::Config,
     diagnostics::{self, DiagnosticsReport},
@@ -616,8 +616,8 @@ unsafe fn close(hwnd: HWND, editor: &Editor) {
         let _ = EnableWindow(editor.owner, true);
     }
     let _ = DestroyWindow(hwnd);
-    if restore && IsWindow(editor.focus).as_bool() {
-        let _ = SetFocus(editor.focus);
+    if restore {
+        editor_ui::restore_owner(editor.owner, editor.focus, !editor.test_mode);
     }
 }
 
@@ -640,11 +640,8 @@ unsafe extern "system" fn proc(
             editor.closing.set(true);
             let _ = KillTimer(hwnd, TIMER_PROBE);
             app::diagnostics_editor_closed(hwnd);
-            if editor.modal.replace(false) && IsWindow(editor.owner).as_bool() {
-                let _ = EnableWindow(editor.owner, true);
-                if IsWindow(editor.focus).as_bool() {
-                    let _ = SetFocus(editor.focus);
-                }
+            if editor.modal.replace(false) {
+                editor_ui::restore_owner(editor.owner, editor.focus, !editor.test_mode);
             }
         }
         return DefWindowProcW(hwnd, message, wparam, lparam);

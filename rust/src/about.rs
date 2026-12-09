@@ -1,5 +1,5 @@
 //! A quiet, themed About window. No alert/message-box sound is invoked.
-use crate::{theme::Palette, win::*};
+use crate::{editor_ui, theme::Palette, win::*};
 use sog::i18n::{self, tr, Locale};
 use std::{cell::Cell, mem::size_of};
 use windows::{
@@ -9,7 +9,7 @@ use windows::{
         Graphics::{Dwm::*, Gdi::*},
         UI::{
             Controls::SetWindowTheme,
-            Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW},
             WindowsAndMessaging::*,
         },
@@ -39,6 +39,7 @@ const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_
 
 struct About {
     owner: HWND,
+    focus: HWND,
     colors: Palette,
     locale: Locale,
     brush: HBRUSH,
@@ -47,6 +48,7 @@ struct About {
     body: Cell<HFONT>,
     dpi: Cell<u32>,
     activate: bool,
+    modal: Cell<bool>,
 }
 impl Drop for About {
     fn drop(&mut self) {
@@ -171,6 +173,7 @@ pub unsafe fn show(
     let actual_dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96);
     let about = Box::new(About {
         owner,
+        focus: GetFocus(),
         colors,
         locale,
         brush: CreateSolidBrush(colors.bg),
@@ -179,6 +182,7 @@ pub unsafe fn show(
         body: Cell::new(font(scale_px(actual_dpi, 15), 400)),
         dpi: Cell::new(actual_dpi),
         activate,
+        modal: Cell::new(false),
     });
     SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(about) as isize);
     let p = state(h).ok_or("关于窗口初始化失败")?;
@@ -331,7 +335,10 @@ pub unsafe fn show(
             return Err(error);
         }
     };
-    let _ = EnableWindow(owner, false);
+    if IsWindowEnabled(owner).as_bool() {
+        p.modal.set(true);
+        let _ = EnableWindow(owner, false);
+    }
     let _ = ShowWindow(h, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
     if activate {
         let _ = SetForegroundWindow(h);
@@ -343,12 +350,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
     if m == WM_NCDESTROY {
         let raw = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut About;
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-        if !raw.is_null() {
+        let restore = if !raw.is_null() {
             let boxed = Box::from_raw(raw);
-            let _ = EnableWindow(boxed.owner, true);
+            let info = (
+                boxed.owner,
+                boxed.focus,
+                boxed.activate,
+                boxed.modal.replace(false),
+            );
             drop(boxed);
-        }
+            info.3.then_some((info.0, info.1, info.2))
+        } else {
+            None
+        };
         crate::app::about_closed(h);
+        if let Some((owner, focus, activate)) = restore {
+            editor_ui::restore_owner(owner, focus, activate);
+        }
         return DefWindowProcW(h, m, wparam, l);
     }
     let Some(p) = state(h) else {
@@ -464,11 +482,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LR
         }
         WM_CLOSE => {
             let owner = p.owner;
+            let focus = p.focus;
             let activate = p.activate;
-            let _ = EnableWindow(owner, true);
+            let restore = p.modal.replace(false);
+            if restore && IsWindow(owner).as_bool() {
+                let _ = EnableWindow(owner, true);
+            }
             let _ = DestroyWindow(h);
-            if activate && IsWindowVisible(owner).as_bool() {
-                let _ = SetForegroundWindow(owner);
+            if restore {
+                editor_ui::restore_owner(owner, focus, activate);
             }
             LRESULT(0)
         }

@@ -577,6 +577,17 @@ enum PropertyAction {
     Sdr(sdr_white::Action),
 }
 
+impl PropertyAction {
+    fn is_write(&self) -> bool {
+        !matches!(
+            self,
+            Self::Vcp(vcp_worker::Action::Editor(
+                vcp_editor::Request::Refresh | vcp_editor::Request::ReadCustom(_),
+            )) | Self::Sdr(sdr_white::Action::Refresh)
+        )
+    }
+}
+
 struct PropertyRequest {
     ticket: u64,
     device_id: String,
@@ -597,6 +608,13 @@ impl PropertyUpdate {
         }
     }
 
+    fn succeeded(&self) -> bool {
+        match self {
+            Self::Vcp(update) => update.report.is_ok(),
+            Self::Sdr(update) => update.raw.is_some() && !update.pending,
+        }
+    }
+
     fn message(self) -> String {
         match self {
             Self::Vcp(update) => update.message,
@@ -609,6 +627,7 @@ struct PropertyActivity {
     ticket: u64,
     binding: Arc<AtomicBool>,
     editor: HWND,
+    is_write: bool,
 }
 
 struct DisplayActionHotkeySave {
@@ -1100,6 +1119,7 @@ fn submit_property(
             ticket,
             binding: Arc::clone(&binding),
             editor,
+            is_write: action.is_write(),
         });
         s.phase = "property";
         Ok((
@@ -6129,6 +6149,12 @@ unsafe fn show_presets() {
     .0 as usize;
     let _ = DestroyMenu(menu);
     if selected == manage {
+        let _ = RedrawWindow(
+            panel,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW,
+        );
         show_preset_editor();
         return;
     }
@@ -6244,6 +6270,7 @@ pub(crate) fn brightness_presets_saved(hwnd: HWND, presets: Vec<BrightnessPreset
             tray_popup::set_presets(popup, &presets);
             sync_display_action_hotkeys();
         }
+        feedback(i18n::t("已更新亮度预设", "Brightness presets updated"));
     }
 }
 
@@ -6301,12 +6328,21 @@ pub(crate) fn profile_editor_closed(hwnd: HWND) {
 }
 
 pub(crate) fn app_profiles_saved(hwnd: HWND, profiles: Vec<profile::AppProfile>) {
-    state(|s| {
+    let saved = state(|s| {
         if s.profile_editor == hwnd {
             s.app_profiles = profiles;
             s.profile_reconcile = true;
+            return true;
         }
-    });
+        false
+    })
+    .unwrap_or(false);
+    if saved {
+        feedback(i18n::t(
+            "已更新应用亮度规则",
+            "App brightness profiles updated",
+        ));
+    }
 }
 
 unsafe fn show_brightness_sequences() {
@@ -7157,12 +7193,18 @@ unsafe fn show_automation_rules() {
 }
 
 pub(crate) fn automation_rules_saved(hwnd: HWND, rules: Vec<AutomationRule>) {
-    state(|s| {
+    let saved = state(|s| {
         if s.automation_editor == hwnd {
             s.automation_rules = rules;
             refresh_runtime_rules(s);
+            return true;
         }
-    });
+        false
+    })
+    .unwrap_or(false);
+    if saved {
+        feedback(i18n::t("已更新自动化规则", "Automation rules updated"));
+    }
 }
 
 pub(crate) fn automation_editor_closed(hwnd: HWND) {
@@ -8986,10 +9028,15 @@ unsafe fn receive_reports() {
                     if s.phase == "property" {
                         s.phase = "light";
                     }
-                    Some((active.editor, !active.binding.load(Ordering::Acquire)))
+                    Some((
+                        active.editor,
+                        !active.binding.load(Ordering::Acquire),
+                        active.is_write,
+                    ))
                 })
                 .flatten();
-                if let Some((editor, invalidated)) = finished {
+                if let Some((editor, invalidated, is_write)) = finished {
+                    let write_succeeded = is_write && update.succeeded();
                     if invalidated {
                         if editor.0.is_null() || update.pending() {
                             feedback(update.message());
@@ -9010,6 +9057,9 @@ unsafe fn receive_reports() {
                                 sdr_editor::complete(editor, ticket, update);
                             }
                             update => feedback(update.message()),
+                        }
+                        if write_succeeded {
+                            request_display_snapshot();
                         }
                     }
                     refresh(false);

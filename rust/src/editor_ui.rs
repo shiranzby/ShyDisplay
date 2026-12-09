@@ -9,7 +9,7 @@ use windows::{
         Graphics::{Dwm::*, Gdi::*},
         UI::{
             Controls::*,
-            Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
             Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -36,6 +36,32 @@ pub(crate) enum ButtonKind {
 
 pub(crate) fn scale(dip: i32, dpi: u32) -> i32 {
     ((i64::from(dip) * i64::from(dpi) + 48) / 96) as i32
+}
+
+pub(crate) unsafe fn restore_owner(owner: HWND, focus: HWND, activate: bool) {
+    if owner.0.is_null() || !IsWindow(owner).as_bool() {
+        return;
+    }
+    let _ = EnableWindow(owner, true);
+    if activate && IsWindowVisible(owner).as_bool() {
+        let _ = SetForegroundWindow(owner);
+    }
+    if (activate || GetForegroundWindow() == owner)
+        && !focus.0.is_null()
+        && IsChild(owner, focus).as_bool()
+        && IsWindowVisible(focus).as_bool()
+        && IsWindowEnabled(focus).as_bool()
+    {
+        let _ = SetFocus(focus);
+    }
+    if IsWindowVisible(owner).as_bool() {
+        let _ = RedrawWindow(
+            owner,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW,
+        );
+    }
 }
 
 pub(crate) unsafe fn apply_chrome(hwnd: HWND, palette: Palette) {
