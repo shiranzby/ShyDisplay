@@ -2587,8 +2587,55 @@ impl Panel {
             }
         }
     }
+    fn glass_layer_colors(&self) -> ((COLORREF, u8), (COLORREF, u8)) {
+        let dark = self.colors.get().dark;
+        match (self.material.get(), dark) {
+            (PanelMaterial::Acrylic, false) => {
+                ((theme::rgb(255, 255, 255), 96), (theme::rgb(0, 0, 0), 20))
+            }
+            (PanelMaterial::Acrylic, true) => (
+                (theme::rgb(38, 38, 38), 64),
+                (theme::rgb(255, 255, 255), 16),
+            ),
+            (PanelMaterial::MicaAlt, false) => {
+                ((theme::rgb(255, 255, 255), 114), (theme::rgb(0, 0, 0), 18))
+            }
+            (PanelMaterial::MicaAlt, true) => {
+                ((theme::rgb(46, 46, 46), 70), (theme::rgb(0, 0, 0), 46))
+            }
+            (_, false) => ((theme::rgb(255, 255, 255), 128), (theme::rgb(0, 0, 0), 18)),
+            (_, true) => ((theme::rgb(58, 58, 58), 76), (theme::rgb(0, 0, 0), 46)),
+        }
+    }
+    fn glass_card_colors(&self) -> ((COLORREF, u8), (COLORREF, u8)) {
+        let dark = self.colors.get().dark;
+        match (self.material.get(), dark) {
+            (PanelMaterial::Acrylic, false) => {
+                ((theme::rgb(255, 255, 255), 148), (theme::rgb(0, 0, 0), 18))
+            }
+            (PanelMaterial::Acrylic, true) => (
+                (theme::rgb(255, 255, 255), 18),
+                (theme::rgb(255, 255, 255), 18),
+            ),
+            (PanelMaterial::MicaAlt, false) => {
+                ((theme::rgb(255, 255, 255), 166), (theme::rgb(0, 0, 0), 16))
+            }
+            (PanelMaterial::MicaAlt, true) => (
+                (theme::rgb(255, 255, 255), 16),
+                (theme::rgb(255, 255, 255), 15),
+            ),
+            (_, false) => ((theme::rgb(255, 255, 255), 178), (theme::rgb(0, 0, 0), 16)),
+            (_, true) => (
+                (theme::rgb(255, 255, 255), 15),
+                (theme::rgb(255, 255, 255), 14),
+            ),
+        }
+    }
     unsafe fn draw_body(&self, dc: HDC, cr: RECT) {
-        FillRect(dc, &cr, self.body_brush());
+        let glass = self.backdrop_ready.get();
+        if !glass {
+            FillRect(dc, &cr, self.body_brush());
+        }
         let fonts = self.fonts.borrow().clone();
         if fonts.len() < 4 {
             return;
@@ -2616,7 +2663,7 @@ impl Panel {
                         colors.secondary
                     },
                 );
-                label(
+                self.draw_label_glass(
                     dc,
                     rect(left + s(24), hdr_y, right - left - s(24), hdr_h),
                     title,
@@ -2637,6 +2684,7 @@ impl Panel {
         }
         let placements = self.placements.borrow().clone();
         let base_row_h = if fluent { 60 } else { 48 };
+        let (card_fill_glass, card_border_glass) = self.glass_card_colors();
         for p in &placements {
             let top = s(p.y) - scroll;
             let row_h = s(p.height);
@@ -2653,7 +2701,15 @@ impl Panel {
             };
             if fluent {
                 let card_rect = rect(left, top + s(2), right - left, row_h - s(4));
-                if !crate::antialias::shape(
+                if glass {
+                    let _ = crate::antialias::shape_alpha(
+                        dc,
+                        card_rect,
+                        s(6) as f32,
+                        Some(card_fill_glass),
+                        Some(card_border_glass),
+                    );
+                } else if !crate::antialias::shape(
                     dc,
                     card_rect,
                     s(6) as f32,
@@ -2671,7 +2727,7 @@ impl Panel {
                 for (index, (_, title, desc)) in items.iter().enumerate() {
                     let x = start + half * index as i32;
                     let width = half - s(if index == 0 { 96 } else { 80 });
-                    label(
+                    self.draw_label_glass(
                         dc,
                         rect(x, label_top, width, s(20)),
                         title,
@@ -2679,7 +2735,7 @@ impl Panel {
                         colors.ink,
                         DT_LEFT | DT_SINGLELINE,
                     );
-                    label(
+                    self.draw_label_glass(
                         dc,
                         rect(x, label_top + s(20), width, s(18)),
                         desc,
@@ -2702,7 +2758,7 @@ impl Panel {
                     (&reading.name, 0, fonts[0], colors.ink),
                     (&reading.detail, 20, fonts[1], colors.secondary),
                 ] {
-                    label(
+                    self.draw_label_glass(
                         dc,
                         rect(left + s(16), label_top + s(offset), title_width, s(20)),
                         value,
@@ -2718,7 +2774,7 @@ impl Panel {
                         .percent
                         .map_or_else(|| "—".into(), |value| format!("{value}%"))
                 };
-                label(
+                self.draw_label_glass(
                     dc,
                     rect(right - s(92), top, s(76), row_h),
                     &readout,
@@ -2727,7 +2783,7 @@ impl Panel {
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                 );
             } else if matches!(p.row.kind, RowKind::DisplayStatus) {
-                label(
+                self.draw_label_glass(
                     dc,
                     rect(left + s(16), top, right - left - s(32), row_h),
                     &self.display_status.borrow(),
@@ -2736,7 +2792,7 @@ impl Panel {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
             } else {
-                label(
+                self.draw_label_glass(
                     dc,
                     rect(left + s(16), label_top, p.text_width, s(20)),
                     p.row.title,
@@ -2744,7 +2800,7 @@ impl Panel {
                     colors.ink,
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-                label(
+                self.draw_label_glass(
                     dc,
                     rect(left + s(16), label_top + s(20), p.text_width, s(18)),
                     p.row.desc,
@@ -2808,8 +2864,17 @@ impl Panel {
         let sheet_radius = s(8);
         if fluent {
             // WinUI 3 elevated content sheet (LayerFillColorDefault) with rounded
-            // top-left corner and subtle 1px hairline dividing it from the Mica rail.
-            if !crate::antialias::rounded_top_left_layer(
+            // top-left corner; uses translucent alpha over live Mica/Acrylic/MicaAlt.
+            if glass {
+                let (sheet_fill, sheet_border) = self.glass_layer_colors();
+                let _ = crate::antialias::rounded_top_left_layer_alpha(
+                    dc,
+                    content_sheet,
+                    sheet_radius as f32,
+                    sheet_fill,
+                    sheet_border,
+                );
+            } else if !crate::antialias::rounded_top_left_layer(
                 dc,
                 content_sheet,
                 sheet_radius as f32,
@@ -2902,7 +2967,7 @@ impl Panel {
             } else {
                 (cr.right - s(444)).max(s(120))
             };
-            label(
+            self.draw_label_glass(
                 dc,
                 rect(title_x, s(54), title_w, s(34)),
                 match self.page.get() {
@@ -2918,7 +2983,7 @@ impl Panel {
                 colors.ink,
                 DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            label(
+            self.draw_label_glass(
                 dc,
                 rect(
                     title_x,
@@ -2968,12 +3033,28 @@ impl Panel {
                 DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
-        let pen = CreatePen(PS_SOLID, 1, colors.line);
-        let old = SelectObject(dc, pen);
-        let _ = MoveToEx(dc, nav_w + s(28), cr.bottom - s(self.footer.get()), None);
-        let _ = LineTo(dc, cr.right - s(28), cr.bottom - s(self.footer.get()));
-        SelectObject(dc, old);
-        let _ = DeleteObject(pen);
+        let footer_y = cr.bottom - s(self.footer.get());
+        if glass {
+            let _ = crate::antialias::line_alpha(
+                dc,
+                ((nav_w + s(28)) as f32, footer_y as f32),
+                ((cr.right - s(28)) as f32, footer_y as f32),
+                if colors.dark {
+                    theme::rgb(255, 255, 255)
+                } else {
+                    theme::rgb(0, 0, 0)
+                },
+                if colors.dark { 22 } else { 18 },
+                1.0,
+            );
+        } else {
+            let pen = CreatePen(PS_SOLID, 1, colors.line);
+            let old = SelectObject(dc, pen);
+            let _ = MoveToEx(dc, nav_w + s(28), footer_y, None);
+            let _ = LineTo(dc, cr.right - s(28), footer_y);
+            SelectObject(dc, old);
+            let _ = DeleteObject(pen);
+        }
         if !self.ready.get() {
             return;
         }
@@ -2989,6 +3070,7 @@ impl Panel {
         // Do not hold the controls RefCell across native queries or rendering:
         // a native EDIT/trackbar can synchronously notify its parent.
         let controls = self.controls.borrow().clone();
+        let mut opaque_edits: Vec<RECT> = Vec::new();
         for (id, h) in controls {
             if !IsWindowVisible(h).as_bool() {
                 continue;
@@ -3016,7 +3098,9 @@ impl Panel {
             let local = rect(0, 0, area.right - area.left, area.bottom - area.top);
             match id {
                 id if edit_control(id) => {
-                    FillRect(dc, &local, self.surface.get());
+                    if !glass {
+                        FillRect(dc, &local, self.surface.get());
+                    }
                     let focused = GetFocus() == h;
                     if fluent {
                         if !crate::antialias::textbox_frame(
@@ -3068,12 +3152,21 @@ impl Panel {
                             WPARAM(dc.0 as usize),
                             LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
                         );
+                        if glass {
+                            let mut clipped_inner = RECT::default();
+                            let edit_root = rect(origin.x, origin.y, client.right, client.bottom);
+                            if IntersectRect(&mut clipped_inner, &edit_root, &visible_area)
+                                .as_bool()
+                            {
+                                opaque_edits.push(clipped_inner);
+                            }
+                        }
                         let _ = RestoreDC(dc, saved);
                     }
                 }
                 id if id == SLIDER || brightness_slider(id) => draw_slider(self, h, dc),
                 STATUS => {
-                    label(
+                    self.draw_label_glass(
                         dc,
                         local,
                         &text(h),
@@ -3088,22 +3181,11 @@ impl Panel {
         }
         if glass {
             if let Some(buffer) = paint.buffer.as_ref() {
-                // Keep GDI-drawn content inside the elevated right content sheet
-                // fully opaque while leaving the rounded top-left corner's exact
-                // GDI+ premultiplied alpha intact over the live DWM backdrop.
-                let corner = sheet_radius.max(1);
-                buffer.mark_opaque(RECT {
-                    left: content_sheet.left + corner,
-                    top: content_sheet.top,
-                    right: content_sheet.right,
-                    bottom: (content_sheet.top + corner).min(content_sheet.bottom),
-                });
-                buffer.mark_opaque(RECT {
-                    left: content_sheet.left,
-                    top: (content_sheet.top + corner).min(content_sheet.bottom),
-                    right: content_sheet.right,
-                    bottom: content_sheet.bottom,
-                });
+                // Only mark GDI-rendered EDIT client rectangles opaque so the
+                // entire right content sheet and cards preserve real Mica/Acrylic alpha.
+                for edit_rect in opaque_edits {
+                    buffer.mark_opaque(edit_rect);
+                }
             }
         }
     }
@@ -4940,8 +5022,9 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
             | NAV_SETTINGS
     );
     let in_body = GetParent(h).ok() == Some(p.body.get());
-    let on_glass = p.backdrop_ready.get() && (caption || is_nav);
-    if !in_body && !on_glass {
+    let glass = p.backdrop_ready.get();
+    let on_glass = glass && (caption || is_nav);
+    if !in_body && !glass {
         FillRect(
             dc,
             &r,
@@ -5206,7 +5289,7 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
                 concentric_circle(dc, cx, cy, inner_r, Some(colors.accent), None);
             }
         }
-        label(
+        p.draw_label_glass(
             dc,
             rect(s(26), 0, r.right - s(26), r.bottom),
             &text(h),
@@ -5381,7 +5464,7 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
                 dc, icon_kind, icon_cx, icon_cy, icon_size, ink, None,
             );
             let text_left = start_x + icon_size.round() as i32 + gap;
-            label(
+            p.draw_label_glass(
                 dc,
                 rect(text_left, 0, (r.right - text_left - s(6)).max(1), r.bottom),
                 &caption_text,
@@ -5411,17 +5494,8 @@ unsafe fn draw_button(p: &Panel, h: HWND, dc: HDC) {
                 ink,
                 None,
             );
-        } else if on_glass {
-            p.draw_label_glass(
-                dc,
-                r,
-                &text(h),
-                if caption { font_caption } else { font_body },
-                ink,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
         } else {
-            label(
+            p.draw_label_glass(
                 dc,
                 r,
                 &text(h),

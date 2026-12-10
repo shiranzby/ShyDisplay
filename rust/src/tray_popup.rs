@@ -1301,7 +1301,9 @@ unsafe fn draw_button_surface(popup: &Popup, control: HWND, dc: HDC, id: i32) {
                 } else {
                     colors.border
                 },
-                if pressed {
+                if focused {
+                    colors.accent
+                } else if pressed {
                     colors.border
                 } else {
                     colors.border_elevation
@@ -1414,6 +1416,8 @@ unsafe fn draw_button_surface(popup: &Popup, control: HWND, dc: HDC, id: i32) {
             },
             if !enabled || pressed {
                 colors.border
+            } else if focused {
+                colors.accent
             } else {
                 colors.border_elevation
             },
@@ -1534,7 +1538,9 @@ unsafe fn draw_button_surface(popup: &Popup, control: HWND, dc: HDC, id: i32) {
             } else {
                 colors.border
             },
-            if pressed {
+            if focused {
+                colors.accent
+            } else if pressed {
                 colors.border
             } else {
                 colors.border_elevation

@@ -458,6 +458,18 @@ pub unsafe fn rounded_top_left_layer(
     fill: COLORREF,
     border: COLORREF,
 ) -> bool {
+    rounded_top_left_layer_alpha(dc, area, radius, (fill, 0xff), (border, 0xff))
+}
+
+/// Draw the WinUI 3 elevated content sheet with explicit alpha so live DWM
+/// Mica / Acrylic / Mica Alt shines through the right-hand content canvas.
+pub unsafe fn rounded_top_left_layer_alpha(
+    dc: HDC,
+    area: RECT,
+    radius: f32,
+    fill: (COLORREF, u8),
+    border: (COLORREF, u8),
+) -> bool {
     let width = i64::from(area.right) - i64::from(area.left);
     let height = i64::from(area.bottom) - i64::from(area.top);
     if dc.0.is_null() || width <= 4 || height <= 4 || !radius.is_finite() {
@@ -480,7 +492,7 @@ pub unsafe fn rounded_top_left_layer(
         } else {
             checked(gp::GdipAddPathRectangle(fill_path.ptr, x, y, w, h))?;
         }
-        let brush = make_brush(fill, 0xff, cf)?;
+        let brush = make_brush(fill.0, fill.1, cf)?;
         checked(gp::GdipFillPath(g, brush.ptr.cast(), fill_path.ptr))?;
 
         let mut stroke_path = Resource::new(gp::GdipDeletePath, cf);
@@ -506,7 +518,16 @@ pub unsafe fn rounded_top_left_layer(
             checked(gp::GdipAddPathLine(stroke_path.ptr, sx, y + h, sx, sy))?;
             checked(gp::GdipAddPathLine(stroke_path.ptr, sx, sy, x + w, sy))?;
         }
-        let pen = make_pen(border, 1.0, false, cf)?;
+        let mut pen = Resource::new(gp::GdipDeletePen, cf);
+        checked(gp::GdipCreatePen1(
+            argb_alpha(border.0, border.1),
+            1.0,
+            gp::UnitPixel,
+            &mut pen.ptr,
+        ))?;
+        if pen.ptr.is_null() {
+            return None;
+        }
         checked(gp::GdipDrawPath(g, pen.ptr, stroke_path.ptr))?;
         Some(())
     })
