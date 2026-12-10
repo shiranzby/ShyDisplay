@@ -20,6 +20,8 @@ icacls $builtExecutable /setintegritylevel M
 if ($LASTEXITCODE -ne 0) { throw 'Cannot label generated executable for desktop access' }
 $artifactDirectory = Join-Path $repoRoot 'artifacts'
 New-Item -ItemType Directory -Path $artifactDirectory -Force | Out-Null
+icacls $artifactDirectory /setintegritylevel '(OI)(CI)M' /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Cannot label artifact directory for medium integrity tools' }
 $packagedExecutable = Join-Path $artifactDirectory 'sog.exe'
 Copy-Item -LiteralPath $builtExecutable -Destination $packagedExecutable -Force
 icacls $packagedExecutable /setintegritylevel M
