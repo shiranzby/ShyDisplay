@@ -21,6 +21,10 @@ use std::{
     marker::PhantomData,
     mem::size_of,
     ptr::{from_mut, from_ref},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -100,6 +104,82 @@ impl Drop for Apartment {
         }
     }
 }
+const WMI_QUERY_STEP_MS: i32 = 250;
+const WMI_QUERY_BUDGET: Duration = Duration::from_millis(4000);
+const WMI_FIRST_ATTEMPT_BUDGET: Duration = Duration::from_millis(2000);
+const WBEM_S_TIMEDOUT: i32 = 0x40004;
+const WMI_RECONNECT_DELAY: Duration = Duration::from_millis(150);
+const WMI_CANCELLED: &str = "WMI 扫描已取消";
+
+enum WmiStep<T> {
+    Item(T),
+    TimedOut,
+    Done,
+}
+
+fn sleep_until_or_cancelled(delay: Duration, is_cancelled: &dyn Fn() -> bool) -> bool {
+    let deadline = Instant::now() + delay;
+    while !is_cancelled() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    false
+}
+
+fn collect_wmi_objects<T, F, C>(
+    deadline: Instant,
+    is_cancelled: C,
+    mut next_step: F,
+) -> Result<Vec<T>, String>
+where
+    F: FnMut(i32) -> Result<WmiStep<T>, String>,
+    C: Fn() -> bool,
+{
+    let mut result = Vec::new();
+    loop {
+        if is_cancelled() {
+            return Err(WMI_CANCELLED.into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("WMI 枚举超时".into());
+        }
+        let wait_ms = remaining.as_millis().min(WMI_QUERY_STEP_MS as u128).max(1) as i32;
+        match next_step(wait_ms)? {
+            WmiStep::Item(item) => {
+                if result.len() >= 64 {
+                    return Err("WMI 返回了过多屏幕实例".into());
+                }
+                result.push(item);
+            }
+            WmiStep::TimedOut => {}
+            WmiStep::Done => return Ok(result),
+        }
+    }
+}
+
+fn is_retryable_wmi_error(error: &str) -> bool {
+    if error.contains(WMI_CANCELLED) {
+        return false;
+    }
+    if error.contains("WMI 枚举超时") {
+        return true;
+    }
+    let upper = error.to_ascii_uppercase();
+    [
+        "0X800706BA",
+        "0X800706BE",
+        "0X80010108",
+        "0X80041033",
+        "0X80041015",
+    ]
+    .iter()
+    .any(|code| upper.contains(code))
+}
+
 struct Wmi {
     svc: wmi::IWbemServices,
     paths: BTreeMap<String, WmiPaths>,
@@ -150,7 +230,22 @@ impl Wmi {
             })
         }
     }
+    #[cfg(test)]
     fn query(&self, query: &str) -> Result<Vec<wmi::IWbemClassObject>, String> {
+        self.query_until(query, Instant::now() + WMI_QUERY_BUDGET, &|| false)
+    }
+    fn query_until(
+        &self,
+        query: &str,
+        deadline: Instant,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<wmi::IWbemClassObject>, String> {
+        if is_cancelled() {
+            return Err(WMI_CANCELLED.into());
+        }
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err("WMI 枚举超时".into());
+        }
         unsafe {
             let en = self
                 .svc
@@ -165,23 +260,22 @@ impl Wmi {
                     None,
                 )
                 .map_err(|e| e.to_string())?;
-            let mut result = Vec::new();
-            for _ in 0..64 {
+            collect_wmi_objects(deadline, is_cancelled, |wait_ms| {
                 let mut objects = [None];
                 let mut count = 0;
-                let status = en.Next(500, &mut objects, &mut count);
+                let status = en.Next(wait_ms, &mut objects, &mut count);
                 status.ok().map_err(|e| e.to_string())?;
                 if count == 0 {
-                    if status.0 == 0x40004 {
-                        return Err("WMI 枚举超时".into());
+                    if status.0 == WBEM_S_TIMEDOUT {
+                        return Ok(WmiStep::TimedOut);
                     }
-                    return Ok(result);
+                    return Ok(WmiStep::Done);
                 }
-                if let Some(object) = objects[0].take() {
-                    result.push(object);
-                }
-            }
-            Err("WMI 返回了过多屏幕实例".into())
+                Ok(match objects[0].take() {
+                    Some(object) => WmiStep::Item(object),
+                    None => WmiStep::Done,
+                })
+            })
         }
     }
     fn property(object: &wmi::IWbemClassObject, name: &str) -> Result<VARIANT, String> {
@@ -234,10 +328,25 @@ impl Wmi {
         self.input = None;
         self.preparation_error = None;
     }
+    #[cfg(test)]
     fn discover_paths(
         &mut self,
         access: &DeviceAccess,
         read_brightness: bool,
+    ) -> Result<Vec<wmi::IWbemClassObject>, String> {
+        self.discover_paths_until(
+            access,
+            read_brightness,
+            Instant::now() + WMI_QUERY_BUDGET,
+            &|| false,
+        )
+    }
+    fn discover_paths_until(
+        &mut self,
+        access: &DeviceAccess,
+        read_brightness: bool,
+        deadline: Instant,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<wmi::IWbemClassObject>, String> {
         self.paths.clear();
         self.preparation_error = None;
@@ -248,7 +357,7 @@ impl Wmi {
                 return Ok(Vec::new());
             };
             let mut objects = Vec::new();
-            for object in self.query(&query)? {
+            for object in self.query_until(&query, deadline, is_cancelled)? {
                 let instance = Self::text(&object, "InstanceName")?;
                 if !access.allows(&format!("wmi:{instance}"), Kind::Internal) {
                     continue;
@@ -267,9 +376,11 @@ impl Wmi {
                 let prepared = (|| -> Result<(), String> {
                     // Resolve paths/signature once while external discovery runs.
                     // Each write still receives a fresh parameter instance.
-                    for object in
-                        self.query("SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE")?
-                    {
+                    for object in self.query_until(
+                        "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE",
+                        deadline,
+                        is_cancelled,
+                    )? {
                         let instance = Self::text(&object, "InstanceName")?;
                         if let Some(paths) = self.paths.get_mut(&normalized(&instance)) {
                             if !paths.methods.is_empty() {
@@ -282,6 +393,9 @@ impl Wmi {
                         return Err("未找到原内置屏方法实例".into());
                     }
                     if self.input.is_none() {
+                        if is_cancelled() {
+                            return Err(WMI_CANCELLED.into());
+                        }
                         let class = self.get_object("WmiMonitorBrightnessMethods")?;
                         unsafe {
                             let mut input = None;
@@ -299,6 +413,9 @@ impl Wmi {
                     Ok(())
                 })();
                 if let Err(error) = prepared {
+                    if error.contains(WMI_CANCELLED) {
+                        return Err(error);
+                    }
                     // Brightness discovery succeeded. Keep this device in the
                     // journal/changes so metadata failure is reported as a
                     // failed write, never a silently missing test channel.
@@ -313,9 +430,14 @@ impl Wmi {
         }
         result
     }
-    fn values(&mut self, access: &DeviceAccess) -> Result<Vec<(String, u32)>, String> {
+    fn values_until(
+        &mut self,
+        access: &DeviceAccess,
+        deadline: Instant,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<(String, u32)>, String> {
         let result: Result<Vec<_>, String> = self
-            .discover_paths(access, true)?
+            .discover_paths_until(access, true, deadline, is_cancelled)?
             .iter()
             .map(|object| {
                 Ok((
@@ -767,6 +889,329 @@ fn hdr_value(target: &Target) -> Result<Option<u32>, String> {
 
 fn sdr_hdr_enabled(target: &Target) -> Result<bool, String> {
     query_hdr_state(target).map(|state| state == Some(true))
+}
+
+fn write_target_hdr(
+    target: &Target,
+    enable: bool,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
+    if !current() {
+        return Err("HDR 切换已取消".into());
+    }
+    let enable = u32::from(enable);
+    let state2 = SetHdrState {
+        header: header(
+            SET_HDR_STATE,
+            size_of::<SetHdrState>(),
+            target.adapter,
+            target.target,
+        ),
+        enable_hdr: enable,
+    };
+    let mut code = unsafe { display::DisplayConfigSetDeviceInfo(from_ref(&state2).cast()) };
+    if code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32 {
+        if !current() {
+            return Err("HDR 切换已取消".into());
+        }
+        let legacy = display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+            header: header(
+                display::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                size_of::<display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
+                target.adapter,
+                target.target,
+            ),
+            Anonymous: display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 { value: enable },
+        };
+        code = unsafe { display::DisplayConfigSetDeviceInfo(&legacy.header) };
+    }
+    if code != 0 {
+        return Err(format!("HDR 写入失败（{code}）"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HdrDisplayState {
+    pub display_id: String,
+    pub name: String,
+    pub supported: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HdrToggleReport {
+    pub states: Vec<HdrDisplayState>,
+    pub matched: usize,
+    pub changed: usize,
+    pub already_matched: usize,
+    pub skipped_unsupported: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+fn hdr_access(restrict_id: Option<&str>) -> Result<DeviceAccess, String> {
+    match restrict_id {
+        Some(id) => DeviceAccess::restricted(vec![id.to_string()]),
+        None => Ok(DeviceAccess::default()),
+    }
+}
+
+fn hdr_allowed(access: &DeviceAccess, display_id: &str) -> bool {
+    access.allows(&format!("hdr:{display_id}"), Kind::Hdr)
+}
+
+pub fn same_hdr_display(candidate: &str, display_id: &str) -> bool {
+    if candidate.is_empty() || display_id.is_empty() {
+        return false;
+    }
+    if let Some((prefix, rest)) = candidate.split_once(':') {
+        if prefix.eq_ignore_ascii_case("ddc") || prefix.eq_ignore_ascii_case("hdr") {
+            return !rest.is_empty() && rest.eq_ignore_ascii_case(display_id);
+        }
+        if prefix.eq_ignore_ascii_case("wmi") {
+            return display_wmi_instance(display_id)
+                .is_some_and(|instance| rest.eq_ignore_ascii_case(&instance));
+        }
+    }
+    candidate.eq_ignore_ascii_case(display_id)
+}
+
+fn default_test_hdr_states() -> Vec<HdrDisplayState> {
+    vec![
+        HdrDisplayState {
+            display_id: "sim-external".into(),
+            name: "模拟 DDC".into(),
+            supported: true,
+            enabled: false,
+        },
+        HdrDisplayState {
+            display_id: "sim-internal".into(),
+            name: "模拟 WMI".into(),
+            supported: false,
+            enabled: false,
+        },
+    ]
+}
+
+fn test_hdr_store() -> &'static Mutex<Vec<HdrDisplayState>> {
+    static STORE: OnceLock<Mutex<Vec<HdrDisplayState>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(default_test_hdr_states()))
+}
+
+pub fn hdr_states(
+    restrict_id: Option<&str>,
+    test_mode: bool,
+) -> Result<Vec<HdrDisplayState>, String> {
+    let access = hdr_access(restrict_id)?;
+    if !access.includes(Kind::Hdr) {
+        return Err("设备不在允许的身份列表中，已拒绝硬件请求".into());
+    }
+    if test_mode {
+        let states = test_hdr_store().lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(states
+            .iter()
+            .filter(|state| hdr_allowed(&access, &state.display_id))
+            .cloned()
+            .collect());
+    }
+    let topology = targets()?;
+    validate_target_identities(&topology)?;
+    Ok(topology
+        .into_iter()
+        .filter(|target| hdr_allowed(&access, &target.id))
+        .map(|target| {
+            let (supported, enabled) = match query_hdr_state(&target) {
+                Ok(Some(true)) => (true, true),
+                Ok(Some(false)) => (true, false),
+                Ok(None) | Err(_) => (false, false),
+            };
+            HdrDisplayState {
+                display_id: target.id,
+                name: target.name,
+                supported,
+                enabled,
+            }
+        })
+        .collect())
+}
+
+pub fn set_hdr_state(
+    target_ids: Option<&[String]>,
+    enable: bool,
+    restrict_id: Option<&str>,
+    test_mode: bool,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<HdrToggleReport, String> {
+    let access = hdr_access(restrict_id)?;
+    if !access.includes(Kind::Hdr) {
+        return Err("设备不在允许的身份列表中，已拒绝硬件请求".into());
+    }
+    if !current() {
+        return Err("HDR 切换已取消".into());
+    }
+    let mut matched = 0;
+    let mut changed = 0;
+    let mut already_matched = 0;
+    let mut skipped_unsupported = 0;
+    let mut failed = Vec::new();
+    if test_mode {
+        let mut store = test_hdr_store().lock().unwrap_or_else(|e| e.into_inner());
+        let mut denied = false;
+        for state in store.iter_mut() {
+            if !current() {
+                return Err("HDR 切换已取消".into());
+            }
+            let wanted = match target_ids {
+                Some(ids) => ids
+                    .iter()
+                    .any(|candidate| same_hdr_display(candidate, &state.display_id)),
+                None => true,
+            };
+            if !wanted {
+                continue;
+            }
+            if !hdr_allowed(&access, &state.display_id) {
+                if target_ids.is_some() {
+                    denied = true;
+                }
+                continue;
+            }
+            matched += 1;
+            if !state.supported {
+                skipped_unsupported += 1;
+            } else if state.enabled == enable {
+                already_matched += 1;
+            } else {
+                state.enabled = enable;
+                changed += 1;
+            }
+        }
+        if matched == 0 && denied {
+            return Err("设备不在允许的身份列表中，已拒绝硬件请求".into());
+        }
+        let states = store
+            .iter()
+            .filter(|state| hdr_allowed(&access, &state.display_id))
+            .cloned()
+            .collect();
+        return Ok(HdrToggleReport {
+            states,
+            matched,
+            changed,
+            already_matched,
+            skipped_unsupported,
+            failed,
+        });
+    }
+    let topology = targets()?;
+    validate_target_identities(&topology)?;
+    let mut planned = Vec::new();
+    let mut denied = false;
+    for target in &topology {
+        let wanted = match target_ids {
+            Some(ids) => ids
+                .iter()
+                .any(|candidate| same_hdr_display(candidate, &target.id)),
+            None => true,
+        };
+        if !wanted {
+            continue;
+        }
+        if !hdr_allowed(&access, &target.id) {
+            if target_ids.is_some() {
+                denied = true;
+            }
+            continue;
+        }
+        planned.push((target.id.clone(), target.name.clone()));
+    }
+    if planned.is_empty() && denied {
+        return Err("设备不在允许的身份列表中，已拒绝硬件请求".into());
+    }
+    for (display_id, initial_name) in planned {
+        if !current() {
+            return Err("HDR 切换已取消".into());
+        }
+        let fresh = match targets().and_then(|topology| {
+            validate_target_identities(&topology)?;
+            Ok(topology)
+        }) {
+            Ok(topology) => topology,
+            Err(_) => {
+                matched += 1;
+                failed.push((initial_name, "显示器拓扑已变化，已停止 HDR 切换".into()));
+                break;
+            }
+        };
+        let Some(fresh_target) = fresh
+            .iter()
+            .find(|target| target.id.eq_ignore_ascii_case(&display_id))
+        else {
+            matched += 1;
+            failed.push((initial_name, "显示器拓扑已变化，已停止 HDR 切换".into()));
+            break;
+        };
+        matched += 1;
+        match query_hdr_state(fresh_target) {
+            Ok(Some(currently_enabled)) if currently_enabled == enable => {
+                already_matched += 1;
+                continue;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                skipped_unsupported += 1;
+                continue;
+            }
+            Err(err) => {
+                failed.push((fresh_target.name.clone(), err));
+                continue;
+            }
+        }
+        if !current() {
+            return Err("HDR 切换已取消".into());
+        }
+        if let Err(err) = write_target_hdr(fresh_target, enable, current) {
+            if !current() {
+                return Err("HDR 切换已取消".into());
+            }
+            failed.push((fresh_target.name.clone(), err));
+            continue;
+        }
+        let mut confirmed = false;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                if !current() {
+                    return Err("HDR 切换已取消".into());
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            if !current() {
+                return Err("HDR 切换已取消".into());
+            }
+            if matches!(query_hdr_state(fresh_target), Ok(Some(state)) if state == enable) {
+                confirmed = true;
+                break;
+            }
+        }
+        if confirmed {
+            changed += 1;
+        } else {
+            failed.push((fresh_target.name.clone(), "HDR 状态回读未确认".into()));
+        }
+    }
+    let states = if failed.is_empty() {
+        hdr_states(restrict_id, false)?
+    } else {
+        hdr_states(restrict_id, false).unwrap_or_default()
+    };
+    Ok(HdrToggleReport {
+        states,
+        matched,
+        changed,
+        already_matched,
+        skipped_unsupported,
+        failed,
+    })
 }
 
 /// A DisplayConfig target whose full identity and active path are checked again
@@ -1486,6 +1931,7 @@ pub struct Native {
     access: DeviceAccess,
     snapshot: Option<TopologyKey>,
     stats: NativeStats,
+    cancel_state: Option<(Arc<AtomicU64>, Option<u64>)>,
     pub test_mode: bool,
 }
 impl Native {
@@ -1498,8 +1944,13 @@ impl Native {
             access: DeviceAccess::default(),
             snapshot: None,
             stats: NativeStats::default(),
+            cancel_state: None,
             test_mode,
         }
+    }
+    pub fn with_generation(mut self, generation: Arc<AtomicU64>) -> Self {
+        self.cancel_state = Some((generation, None));
+        self
     }
     /// A fail-closed hardware test backend. Restrictions apply before physical
     /// enumeration as well as to every direct read/write/apply entry point.
@@ -1799,6 +2250,99 @@ impl Native {
             Ok((min, value, max))
         }
     }
+    fn cancel_guard(&self) -> Option<(Arc<AtomicU64>, u64)> {
+        self.cancel_state.as_ref().and_then(|(current, expected)| {
+            expected.map(|expected| (Arc::clone(current), expected))
+        })
+    }
+    fn run_wmi_with_reconnect<T>(
+        &mut self,
+        op: impl Fn(&mut Wmi, Instant, &dyn Fn() -> bool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cancel_guard = self.cancel_guard();
+        let is_cancelled = move || {
+            cancel_guard
+                .as_ref()
+                .is_some_and(|(current, expected)| current.load(Ordering::Acquire) != *expected)
+        };
+        if is_cancelled() {
+            return Err(WMI_CANCELLED.into());
+        }
+        let total_deadline = Instant::now() + WMI_QUERY_BUDGET;
+        let first_deadline = (Instant::now() + WMI_FIRST_ATTEMPT_BUDGET).min(total_deadline);
+        let had_existing = self.wmi.is_some();
+        let first = (|| {
+            if self.wmi.is_none() {
+                if is_cancelled() {
+                    return Err(WMI_CANCELLED.into());
+                }
+                self.wmi = Some(Wmi::connect()?);
+            }
+            let wmi = self.wmi.as_mut().ok_or_else(|| "WMI 不可用".to_string())?;
+            op(wmi, first_deadline, &is_cancelled)
+        })();
+        let prep_retryable = self
+            .wmi
+            .as_ref()
+            .and_then(|wmi| wmi.preparation_error.as_deref())
+            .is_some_and(is_retryable_wmi_error);
+        let should_retry = match &first {
+            Ok(_) => prep_retryable,
+            Err(err) => {
+                !err.contains(WMI_CANCELLED) && (had_existing || is_retryable_wmi_error(err))
+            }
+        };
+        if !should_retry {
+            if first.is_err() {
+                self.wmi = None;
+            }
+            return first;
+        }
+        // Reconnect within the same total scan budget; a stale provider proxy or
+        // transient preparation timeout must not persist across scans and COM is
+        // released on this same worker thread even if retry is skipped/cancelled.
+        self.wmi = None;
+        if is_cancelled() {
+            return Err(WMI_CANCELLED.into());
+        }
+        if total_deadline.saturating_duration_since(Instant::now()) <= WMI_RECONNECT_DELAY {
+            return first;
+        }
+        if !sleep_until_or_cancelled(WMI_RECONNECT_DELAY, &is_cancelled) {
+            return Err(WMI_CANCELLED.into());
+        }
+        if total_deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
+            return first;
+        }
+        let retry = (|| {
+            if is_cancelled() {
+                return Err(WMI_CANCELLED.into());
+            }
+            self.wmi = Some(Wmi::connect()?);
+            let wmi = self.wmi.as_mut().ok_or_else(|| "WMI 不可用".to_string())?;
+            op(wmi, total_deadline, &is_cancelled)
+        })();
+        match retry {
+            Ok(value) => Ok(value),
+            Err(retry_err) => {
+                self.wmi = None;
+                if retry_err.contains(WMI_CANCELLED) {
+                    return Err(retry_err);
+                }
+                // If the first attempt already produced a valid brightness read
+                // and only method preparation hit a transient error, preserve
+                // that reading while keeping `self.wmi = None` so subsequent
+                // writes fail closed instead of using a broken method binding.
+                match first {
+                    Ok(first_value) => Ok(first_value),
+                    Err(_) => Err(retry_err),
+                }
+            }
+        }
+    }
     fn scan_internal(
         &mut self,
         access: &DeviceAccess,
@@ -1807,34 +2351,18 @@ impl Native {
         if !requested {
             return Ok(Vec::new());
         }
-        if self.wmi.is_none() {
-            self.wmi = Some(Wmi::connect()?);
-        }
-        let result = self.wmi.as_mut().ok_or("WMI 不可用")?.values(access);
-        if result.is_err() {
-            // Reconnect on the next scan; a stale provider connection is not a
-            // permanent failed cache and COM is released on this same worker.
-            self.wmi = None;
-        }
-        result
+        self.run_wmi_with_reconnect(|wmi, deadline, is_cancelled| {
+            wmi.values_until(access, deadline, is_cancelled)
+        })
     }
     fn rebind_internal(&mut self, access: &DeviceAccess, requested: bool) -> Result<(), String> {
         if !requested {
             return Ok(());
         }
-        if self.wmi.is_none() {
-            self.wmi = Some(Wmi::connect()?);
-        }
-        let result = self
-            .wmi
-            .as_mut()
-            .ok_or("WMI 不可用")?
-            .discover_paths(access, false)
-            .map(|_| ());
-        if result.is_err() {
-            self.wmi = None;
-        }
-        result
+        self.run_wmi_with_reconnect(|wmi, deadline, is_cancelled| {
+            wmi.discover_paths_until(access, false, deadline, is_cancelled)
+                .map(|_| ())
+        })
     }
     fn rebind_resources(&mut self, entries: &[Device]) -> Result<Vec<String>, String> {
         validate_recovery_entries(&self.access, entries)?;
@@ -2056,37 +2584,7 @@ impl Native {
             ),
             Kind::Hdr => {
                 let target = self.target_binding(id).ok_or("原 HDR 屏已断开")?;
-                let enable = u32::from(value != 0);
-                let state2 = SetHdrState {
-                    header: header(
-                        SET_HDR_STATE,
-                        size_of::<SetHdrState>(),
-                        target.adapter,
-                        target.target,
-                    ),
-                    enable_hdr: enable,
-                };
-                let mut code =
-                    unsafe { display::DisplayConfigSetDeviceInfo(from_ref(&state2).cast()) };
-                if code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32
-                {
-                    let legacy = display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
-                        header: header(
-                            display::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
-                            size_of::<display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
-                            target.adapter,
-                            target.target,
-                        ),
-                        Anonymous: display::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 {
-                            value: enable,
-                        },
-                    };
-                    code = unsafe { display::DisplayConfigSetDeviceInfo(&legacy.header) };
-                }
-                if code != 0 {
-                    return Err(format!("HDR 写入失败（{code}）"));
-                }
-                Ok(())
+                write_target_hdr(target, value != 0, current)
             }
         })();
         if result.is_err() || kind == Kind::Hdr {
@@ -2745,6 +3243,11 @@ fn discover_physical(
     Ok((candidates, warnings))
 }
 impl Backend for Native {
+    fn set_active_generation(&mut self, expected: Option<u64>) {
+        if let Some((_, active)) = &mut self.cancel_state {
+            *active = expected;
+        }
+    }
     fn configure_brightness(&mut self, cfg: &Config) {
         let preferences = cfg
             .display_preferences
@@ -3251,6 +3754,98 @@ mod tests {
         assert!(validate_wmi_method_return(Ok(Some(VARIANT::new()))).is_err());
         assert!(validate_wmi_method_return(Ok(Some(VARIANT::from("not a result")))).is_err());
     }
+    #[test]
+    fn collect_wmi_objects_tolerates_transient_timeouts_and_respects_deadline_and_cancel() {
+        let mut steps = vec![
+            Ok(WmiStep::TimedOut),
+            Ok(WmiStep::TimedOut),
+            Ok(WmiStep::Item("panel-a")),
+            Ok(WmiStep::TimedOut),
+            Ok(WmiStep::Item("panel-b")),
+            Ok(WmiStep::Done),
+        ]
+        .into_iter();
+        let mut observed_waits = Vec::new();
+        let collected = collect_wmi_objects(
+            Instant::now() + Duration::from_secs(1),
+            || false,
+            |wait_ms| {
+                observed_waits.push(wait_ms);
+                steps.next().unwrap_or(Ok(WmiStep::Done))
+            },
+        )
+        .unwrap();
+        assert_eq!(collected, vec!["panel-a", "panel-b"]);
+        assert!(observed_waits
+            .iter()
+            .all(|&ms| (1..=WMI_QUERY_STEP_MS).contains(&ms)));
+
+        let mut clamped_waits = Vec::new();
+        let err = collect_wmi_objects::<&str, _, _>(
+            Instant::now() + Duration::from_millis(25),
+            || false,
+            |wait_ms| {
+                clamped_waits.push(wait_ms);
+                thread::sleep(Duration::from_millis(12));
+                Ok(WmiStep::TimedOut)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "WMI 枚举超时");
+        assert!(clamped_waits.len() >= 2);
+        assert!(clamped_waits.iter().all(|&ms| ms <= 30));
+
+        // Even continuous Item responses must obey the unified deadline.
+        let stream_err = collect_wmi_objects::<&str, _, _>(
+            Instant::now() + Duration::from_millis(15),
+            || false,
+            |_| {
+                thread::sleep(Duration::from_millis(10));
+                Ok(WmiStep::Item("slow-panel"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stream_err, "WMI 枚举超时");
+
+        // Cancellation aborts before invoking the next WMI enumeration step.
+        let cancel_steps = AtomicUsize::new(0);
+        let cancel_err = collect_wmi_objects::<&str, _, _>(
+            Instant::now() + Duration::from_secs(1),
+            || cancel_steps.load(Ordering::Acquire) >= 1,
+            |_| {
+                cancel_steps.fetch_add(1, Ordering::AcqRel);
+                Ok(WmiStep::TimedOut)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err, WMI_CANCELLED);
+        assert_eq!(cancel_steps.load(Ordering::Acquire), 1);
+
+        let hard_err = collect_wmi_objects::<&str, _, _>(
+            Instant::now() + Duration::from_secs(1),
+            || false,
+            |_| Err("RPC 服务器不可用 (0x800706BA)".into()),
+        )
+        .unwrap_err();
+        assert!(hard_err.contains("0x800706BA"));
+    }
+    #[test]
+    fn is_retryable_wmi_error_matches_timeout_and_transient_rpc_codes() {
+        assert!(is_retryable_wmi_error("WMI 枚举超时"));
+        assert!(is_retryable_wmi_error("RPC 服务器不可用 (0x800706BA)"));
+        assert!(is_retryable_wmi_error("0x800706ba"));
+        assert!(is_retryable_wmi_error("0x800706BE"));
+        assert!(is_retryable_wmi_error("对象已断开连接 (0x80010108)"));
+        assert!(is_retryable_wmi_error("WBEM_E_SHUTTING_DOWN (0x80041033)"));
+        assert!(is_retryable_wmi_error("0x80041015"));
+
+        assert!(!is_retryable_wmi_error(WMI_CANCELLED));
+        assert!(!is_retryable_wmi_error(""));
+        assert!(!is_retryable_wmi_error("内置屏实例身份不唯一"));
+        assert!(!is_retryable_wmi_error("不支持此操作 (0x8004100C)"));
+        assert!(!is_retryable_wmi_error("未找到 (0x80041002)"));
+        assert!(!is_retryable_wmi_error("拒绝访问 (0x80070005)"));
+    }
     use crate::engine::confirm_change;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -3712,5 +4307,195 @@ mod tests {
         assert!(b.started_ms < a.started_ms + a.elapsed_ms);
         assert!(local.started_ms < a.started_ms + a.elapsed_ms);
         assert!(a.started_ms < local.started_ms + local.elapsed_ms);
+    }
+}
+
+#[cfg(test)]
+mod hdr_toggle_tests {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    struct TestHdrScope {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl TestHdrScope {
+        fn lock() -> Self {
+            static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let guard = TEST_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *test_hdr_store().lock().unwrap_or_else(|e| e.into_inner()) = default_test_hdr_states();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for TestHdrScope {
+        fn drop(&mut self) {
+            *test_hdr_store().lock().unwrap_or_else(|e| e.into_inner()) = default_test_hdr_states();
+        }
+    }
+
+    #[test]
+    fn same_hdr_display_matches_raw_ddc_hdr_and_wmi_identities() {
+        let display_id =
+            r"\\?\DISPLAY#DELA001#5&1234abcd&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let other_id =
+            r"\\?\DISPLAY#DELA001#5&1234abcd&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+
+        assert!(same_hdr_display(display_id, display_id));
+        assert!(same_hdr_display(
+            &display_id.to_ascii_lowercase(),
+            display_id
+        ));
+        assert!(same_hdr_display(&format!("ddc:{display_id}"), display_id));
+        assert!(same_hdr_display(
+            &format!("DDC:{}", display_id.to_ascii_lowercase()),
+            display_id
+        ));
+        assert!(same_hdr_display(&format!("hdr:{display_id}"), display_id));
+        assert!(same_hdr_display(
+            &format!("HDR:{}", display_id.to_ascii_lowercase()),
+            display_id
+        ));
+        assert!(same_hdr_display(
+            r"wmi:DISPLAY\DELA001\5&1234abcd&0&UID4352_0",
+            display_id
+        ));
+        assert!(same_hdr_display(
+            r"WMI:display\dela001\5&1234abcd&0&uid4352_0",
+            display_id
+        ));
+
+        assert!(!same_hdr_display(&format!("ddc:{other_id}"), display_id));
+        assert!(!same_hdr_display(&format!("hdr:{other_id}"), display_id));
+        assert!(!same_hdr_display(
+            r"wmi:DISPLAY\DELA001\5&1234abcd&0&UID4353_0",
+            display_id
+        ));
+        assert!(!same_hdr_display("ddc:", display_id));
+        assert!(!same_hdr_display("", display_id));
+        assert!(!same_hdr_display(display_id, ""));
+    }
+
+    #[test]
+    fn test_mode_global_hdr_toggle_updates_supported_and_skips_unsupported() {
+        let _scope = TestHdrScope::lock();
+
+        let initial = hdr_states(None, true).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert!(initial.iter().any(|s| s.supported && !s.enabled));
+        assert!(initial.iter().any(|s| !s.supported && !s.enabled));
+
+        let on = set_hdr_state(None, true, None, true, &|| true).unwrap();
+        assert_eq!(on.matched, 2);
+        assert_eq!(on.changed, 1);
+        assert_eq!(on.already_matched, 0);
+        assert_eq!(on.skipped_unsupported, 1);
+        assert!(on.failed.is_empty());
+        assert!(on
+            .states
+            .iter()
+            .any(|s| s.display_id == "sim-external" && s.supported && s.enabled));
+        assert!(on
+            .states
+            .iter()
+            .any(|s| s.display_id == "sim-internal" && !s.supported && !s.enabled));
+
+        let on_again = set_hdr_state(None, true, None, true, &|| true).unwrap();
+        assert_eq!(on_again.matched, 2);
+        assert_eq!(on_again.changed, 0);
+        assert_eq!(on_again.already_matched, 1);
+        assert_eq!(on_again.skipped_unsupported, 1);
+        assert!(on_again.failed.is_empty());
+
+        let readback = hdr_states(None, true).unwrap();
+        assert_eq!(readback, on.states);
+
+        let off = set_hdr_state(None, false, None, true, &|| true).unwrap();
+        assert_eq!(off.matched, 2);
+        assert_eq!(off.changed, 1);
+        assert_eq!(off.already_matched, 0);
+        assert_eq!(off.skipped_unsupported, 1);
+        assert!(off.failed.is_empty());
+        assert!(off.states.iter().all(|s| !s.enabled));
+    }
+
+    #[test]
+    fn test_mode_single_display_toggle_by_ddc_id_and_unsupported_skip() {
+        let _scope = TestHdrScope::lock();
+
+        let target = vec!["ddc:sim-external".to_string()];
+        let report = set_hdr_state(Some(&target), true, None, true, &|| true).unwrap();
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.changed, 1);
+        assert_eq!(report.already_matched, 0);
+        assert_eq!(report.skipped_unsupported, 0);
+        assert!(report.failed.is_empty());
+        assert!(
+            report
+                .states
+                .iter()
+                .find(|s| s.display_id == "sim-external")
+                .unwrap()
+                .enabled
+        );
+
+        let unsupported_target = vec!["ddc:sim-internal".to_string()];
+        let skipped = set_hdr_state(Some(&unsupported_target), true, None, true, &|| true).unwrap();
+        assert_eq!(skipped.matched, 1);
+        assert_eq!(skipped.changed, 0);
+        assert_eq!(skipped.already_matched, 0);
+        assert_eq!(skipped.skipped_unsupported, 1);
+        assert!(skipped.failed.is_empty());
+        assert!(
+            !skipped
+                .states
+                .iter()
+                .find(|s| s.display_id == "sim-internal")
+                .unwrap()
+                .enabled
+        );
+
+        let restricted = hdr_states(Some("hdr:sim-external"), true).unwrap();
+        assert_eq!(restricted.len(), 1);
+        assert_eq!(restricted[0].display_id, "sim-external");
+        assert!(restricted[0].enabled);
+
+        let restricted_off =
+            set_hdr_state(None, false, Some("hdr:sim-external"), true, &|| true).unwrap();
+        assert_eq!(restricted_off.matched, 1);
+        assert_eq!(restricted_off.changed, 1);
+        assert_eq!(restricted_off.already_matched, 0);
+        assert_eq!(restricted_off.skipped_unsupported, 0);
+        assert_eq!(restricted_off.states.len(), 1);
+        assert!(!restricted_off.states[0].enabled);
+    }
+
+    #[test]
+    fn hdr_restrict_id_enforces_exact_hdr_channel_and_supports_cancellation() {
+        let _scope = TestHdrScope::lock();
+
+        assert!(hdr_states(Some("ddc:sim-external"), true).is_err());
+        assert!(hdr_states(Some("wmi:sim-internal"), true).is_err());
+        assert!(hdr_states(Some("sim-external"), true).is_err());
+        assert!(set_hdr_state(None, true, Some("ddc:sim-external"), true, &|| true).is_err());
+        assert!(set_hdr_state(None, true, Some("wmi:sim-internal"), true, &|| true).is_err());
+        assert!(set_hdr_state(None, true, Some("sim-external"), true, &|| true).is_err());
+        assert!(set_hdr_state(
+            Some(&["ddc:sim-internal".to_string()]),
+            true,
+            Some("hdr:sim-external"),
+            true,
+            &|| true,
+        )
+        .is_err());
+
+        let cancelled = set_hdr_state(None, true, Some("hdr:sim-external"), true, &|| false);
+        assert!(cancelled.is_err());
+        let after = hdr_states(Some("hdr:sim-external"), true).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(!after[0].enabled);
     }
 }

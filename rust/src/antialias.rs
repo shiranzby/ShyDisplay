@@ -624,6 +624,8 @@ pub enum FluentIcon {
     Import,
     Shield,
     Link,
+    MonitorControlsChevron,
+    BackArrow,
 }
 
 unsafe fn draw_crescent(
@@ -1386,6 +1388,85 @@ pub unsafe fn fluent_icon(
                 let _ = gp::GdipDrawPath(g, pen.ptr, right.ptr);
                 let _ = gp::GdipRestoreGraphics(g, state);
             }
+            FluentIcon::MonitorControlsChevron => {
+                for (row_y, knob_x) in [(5.4_f32, 6.0_f32), (10.6_f32, 3.8_f32)] {
+                    let kr = 1.45 * unit;
+                    let left_end = px(knob_x) - kr;
+                    if left_end > px(1.0) {
+                        checked(gp::GdipDrawLine(
+                            g,
+                            pen.ptr,
+                            px(1.0),
+                            py(row_y),
+                            left_end,
+                            py(row_y),
+                        ))?;
+                    }
+                    let right_start = px(knob_x) + kr;
+                    if right_start < px(9.2) {
+                        checked(gp::GdipDrawLine(
+                            g,
+                            pen.ptr,
+                            right_start,
+                            py(row_y),
+                            px(9.2),
+                            py(row_y),
+                        ))?;
+                    }
+                    checked(gp::GdipDrawEllipse(
+                        g,
+                        pen.ptr,
+                        px(knob_x) - kr,
+                        py(row_y) - kr,
+                        kr * 2.0,
+                        kr * 2.0,
+                    ))?;
+                }
+                let mut chevron = Resource::new(gp::GdipDeletePath, cf);
+                checked(gp::GdipCreatePath(gp::FillModeWinding, &mut chevron.ptr))?;
+                checked(gp::GdipAddPathLine(
+                    chevron.ptr,
+                    px(11.4),
+                    py(4.8),
+                    px(14.4),
+                    py(8.0),
+                ))?;
+                checked(gp::GdipAddPathLine(
+                    chevron.ptr,
+                    px(14.4),
+                    py(8.0),
+                    px(11.4),
+                    py(11.2),
+                ))?;
+                checked(gp::GdipDrawPath(g, pen.ptr, chevron.ptr))?;
+            }
+            FluentIcon::BackArrow => {
+                checked(gp::GdipDrawLine(
+                    g,
+                    pen.ptr,
+                    px(2.6),
+                    py(8.0),
+                    px(13.4),
+                    py(8.0),
+                ))?;
+                let mut head = Resource::new(gp::GdipDeletePath, cf);
+                checked(gp::GdipCreatePath(gp::FillModeWinding, &mut head.ptr))?;
+                checked(gp::GdipAddPathLine(
+                    head.ptr,
+                    px(6.8),
+                    py(3.8),
+                    px(2.6),
+                    py(8.0),
+                ))?;
+                checked(gp::GdipAddPathLine(
+                    head.ptr,
+                    px(2.6),
+                    py(8.0),
+                    px(6.8),
+                    py(12.2),
+                ))?;
+                checked(gp::GdipDrawPath(g, pen.ptr, head.ptr))?;
+            }
         }
         Some(())
     })
@@ -1536,6 +1617,8 @@ mod tests {
                 FluentIcon::Import,
                 FluentIcon::Shield,
                 FluentIcon::Link,
+                FluentIcon::MonitorControlsChevron,
+                FluentIcon::BackArrow,
             ];
             for icon in icons {
                 buf.fill(0x00FF_FFFF);

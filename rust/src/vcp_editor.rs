@@ -147,6 +147,7 @@ struct Editor {
     custom_code: Cell<Option<u8>>,
     request: Cell<Option<u64>>,
     update: RefCell<Option<Update>>,
+    confirming: Cell<bool>,
     closing: Cell<bool>,
     modal: Cell<bool>,
 }
@@ -201,6 +202,39 @@ fn property_label(property: VcpProperty, locale: Locale) -> &'static str {
     }
 }
 
+/// Format an MCCS VCP 0x60 input source value with a short port name for compact UI pills.
+pub(crate) fn mccs_input_short_label(code: u32) -> String {
+    match code {
+        0x01 => "VGA 1".into(),
+        0x02 => "VGA 2".into(),
+        0x03 => "DVI 1".into(),
+        0x04 => "DVI 2".into(),
+        0x0F => "DP 1".into(),
+        0x10 => "DP 2".into(),
+        0x11 => "HDMI 1".into(),
+        0x12 => "HDMI 2".into(),
+        0x13 => "HDMI 3".into(),
+        0x14 => "HDMI 4".into(),
+        0x1B => "USB-C".into(),
+        _ => format!("0x{code:02X}"),
+    }
+}
+
+fn strip_display_prefix(id: &str) -> &str {
+    if let Some((prefix, rest)) = id.split_once(':') {
+        if prefix.eq_ignore_ascii_case("ddc") || prefix.eq_ignore_ascii_case("hdr") {
+            return rest;
+        }
+    }
+    id
+}
+
+fn same_editor_display(row_id: &str, candidate: &str) -> bool {
+    let a = strip_display_prefix(row_id);
+    let b = strip_display_prefix(candidate);
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
 /// Format an MCCS VCP 0x60 input source value with a human-friendly port name.
 fn mccs_input_label(code: u32, _locale: Locale) -> String {
     match code {
@@ -251,12 +285,13 @@ unsafe fn add(
     Ok(child)
 }
 
-pub(crate) unsafe fn show(
+pub(crate) unsafe fn show_for_display(
     owner: HWND,
     displays: &[DisplayInfo],
     cfg: &Config,
     palette: Palette,
     test: bool,
+    initial_device_id: Option<&str>,
 ) -> Result<HWND, String> {
     let locale = i18n::current();
     let mut rows = Vec::<(String, String)>::new();
@@ -316,6 +351,19 @@ pub(crate) unsafe fn show(
         )
     })?;
 
+    let initial_index = match initial_device_id {
+        Some(target) => rows
+            .iter()
+            .position(|(id, _)| same_editor_display(id, target))
+            .ok_or_else(|| {
+                t(
+                    "找不到指定的外接显示器",
+                    "Could not find the specified external monitor.",
+                )
+                .to_string()
+            })?,
+        None => 0,
+    };
     register("SOGRustVcpEditor", Some(proc), HBRUSH::default())?;
     let state = Rc::new(Editor {
         owner,
@@ -332,10 +380,11 @@ pub(crate) unsafe fn show(
         mono_font: Cell::new(mono_font(scale(12))),
         dpi: Cell::new(dpi),
         displays: rows,
-        current: Cell::new(0),
+        current: Cell::new(initial_index),
         custom_code: Cell::new(None),
         request: Cell::new(None),
         update: RefCell::new(None),
+        confirming: Cell::new(false),
         closing: Cell::new(false),
         modal: Cell::new(false),
     });
@@ -638,13 +687,14 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
             .into());
         }
     }
-    SendMessageW(picker, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+    let initial = state.current.get();
+    SendMessageW(picker, CB_SETCURSEL, WPARAM(initial), LPARAM(0));
 
     let identity = add(
         hwnd,
         state,
         IDENTITY,
-        &state.displays[0].0,
+        &state.displays[initial].0,
         w!("STATIC"),
         STATIC_ELLIPSIS,
     )?;
@@ -1123,7 +1173,10 @@ unsafe fn confirm_input(hwnd: HWND, state: &Editor) {
         );
         return;
     }
-    let display = &state.displays[state.current.get()].1;
+    let (confirmed_device_id, display) = {
+        let entry = &state.displays[state.current.get()];
+        (entry.0.clone(), entry.1.clone())
+    };
     let cur_label = mccs_input_label(current, locale);
     let dst_label = mccs_input_label(u32::from(target), locale);
     let prompt = match locale {
@@ -1136,16 +1189,19 @@ unsafe fn confirm_input(hwnd: HWND, state: &Editor) {
     };
     let message = wide(&prompt);
     let caption = wide(tr(locale, "确认切换输入源", "Confirm Input Switch"));
-    if MessageBoxW(
+    state.confirming.set(true);
+    let answer = MessageBoxW(
         hwnd,
         PCWSTR(message.as_ptr()),
         PCWSTR(caption.as_ptr()),
         MB_YESNO | MB_DEFBUTTON2,
-    ) == IDYES
-    {
-        submit(
+    );
+    state.confirming.set(false);
+    if answer == IDYES {
+        submit_for_device(
             hwnd,
             state,
+            confirmed_device_id,
             Request::Apply {
                 code: 0x60,
                 value: u32::from(target),
@@ -1214,7 +1270,10 @@ unsafe fn confirm_custom(hwnd: HWND, state: &Editor) {
         );
         return;
     }
-    let display = &state.displays[state.current.get()].1;
+    let (confirmed_device_id, display) = {
+        let entry = &state.displays[state.current.get()];
+        (entry.0.clone(), entry.1.clone())
+    };
     let prompt = match locale {
         Locale::Zh => format!(
             "{display}\n将 VCP 0x{code:02X} 从 {current} 改为 {value}（范围 0–{maximum}）？\n\n请先核对显示器文档中的代码用途。"
@@ -1225,16 +1284,19 @@ unsafe fn confirm_custom(hwnd: HWND, state: &Editor) {
     };
     let message = wide(&prompt);
     let caption = wide(tr(locale, "确认写入厂商属性", "Confirm Custom VCP Write"));
-    if MessageBoxW(
+    state.confirming.set(true);
+    let answer = MessageBoxW(
         hwnd,
         PCWSTR(message.as_ptr()),
         PCWSTR(caption.as_ptr()),
         MB_YESNO | MB_DEFBUTTON2,
-    ) == IDYES
-    {
-        submit(
+    );
+    state.confirming.set(false);
+    if answer == IDYES {
+        submit_for_device(
             hwnd,
             state,
+            confirmed_device_id,
             Request::Apply {
                 code,
                 value,
@@ -1246,11 +1308,15 @@ unsafe fn confirm_custom(hwnd: HWND, state: &Editor) {
 }
 
 unsafe fn submit(hwnd: HWND, state: &Editor, request: Request) {
+    let device_id = state.displays[state.current.get()].0.clone();
+    submit_for_device(hwnd, state, device_id, request);
+}
+
+unsafe fn submit_for_device(hwnd: HWND, state: &Editor, device_id: String, request: Request) {
     if state.closing.get() || state.request.get().is_some() {
         return;
     }
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    let device_id = state.displays[state.current.get()].0.clone();
     state.request.set(Some(ticket));
     render(hwnd, state, false);
     if state.closing.get() {
@@ -1270,6 +1336,51 @@ unsafe fn submit(hwnd: HWND, state: &Editor, request: Request) {
             set_text(control(hwnd, STATUS), &error);
         }
     }
+}
+
+pub(crate) unsafe fn select_display(hwnd: HWND, device_id: &str) -> bool {
+    let Some(state) = editor(hwnd) else {
+        return false;
+    };
+    if state.closing.get() || state.request.get().is_some() || state.confirming.get() {
+        return false;
+    }
+    let Some(index) = state
+        .displays
+        .iter()
+        .position(|(id, _)| same_editor_display(id, device_id))
+    else {
+        return false;
+    };
+    if state.current.get() == index {
+        return true;
+    }
+    state.current.set(index);
+    state.custom_code.set(None);
+    SendMessageW(
+        control(hwnd, DISPLAY),
+        CB_SETCURSEL,
+        WPARAM(index),
+        LPARAM(0),
+    );
+    let selected_id = state.displays[index].0.clone();
+    set_text(control(hwnd, IDENTITY), &selected_id);
+    if let Some(mut cached) = app::cached_vcp_update(&selected_id) {
+        let locale = i18n::current();
+        cached.message = tr(
+            locale,
+            "已从缓存加载（0 ms），点击「刷新」可重新读取显示器。",
+            "Loaded from cache (0 ms). Click Refresh to re-read monitor.",
+        )
+        .into();
+        state.update.replace(Some(cached));
+        render(hwnd, &state, true);
+    } else {
+        state.update.replace(None);
+        render(hwnd, &state, true);
+        submit(hwnd, &state, Request::Refresh);
+    }
+    true
 }
 
 #[allow(dead_code)]

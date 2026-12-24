@@ -317,6 +317,7 @@ impl<'a> WriteAcknowledgements<'a> {
 }
 pub trait Backend {
     fn configure_brightness(&mut self, _cfg: &Config) {}
+    fn set_active_generation(&mut self, _expected: Option<u64>) {}
     fn scan(&mut self) -> Result<Inventory, String>;
     fn scan_required(&mut self, request: ScanRequest) -> Result<Inventory, String> {
         let mut inventory = self.scan()?;

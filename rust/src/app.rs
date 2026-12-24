@@ -55,7 +55,7 @@ use sog::{
 };
 use std::{
     cell::RefCell,
-    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, VecDeque},
     fs,
     hash::{Hash, Hasher},
     mem::size_of,
@@ -129,7 +129,13 @@ const CLI_BRIGHTNESS_LIMIT: usize = 2048;
 const CLI_USE_TIME: &str = "use-time";
 // Up to 16 property and 16 preset shortcuts, with room for a replacement set.
 const DISPLAY_ACTION_HOTKEY_IDS: std::ops::Range<i32> = 200..264;
-const VCP_HOTKEY_TICKET: u64 = 0;
+static NEXT_BACKGROUND_PROPERTY_TICKET: AtomicU64 = AtomicU64::new(1 << 40);
+static NEXT_TRAY_PROPERTY_TICKET: AtomicU64 = AtomicU64::new(1 << 48);
+static NEXT_VCP_PREFETCH_TICKET: AtomicU64 = AtomicU64::new(1);
+
+fn next_background_property_ticket() -> u64 {
+    NEXT_BACKGROUND_PROPERTY_TICKET.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone)]
 struct Options {
@@ -545,7 +551,7 @@ fn normal_profile_path(resolved: PathBuf) -> PathBuf {
 fn profile_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Operation {
     Dark,
     Light,
@@ -560,6 +566,16 @@ enum Operation {
     Profile,
     Idle(IdleRequest),
     Property,
+    ToggleHdr {
+        target_ids: Option<Vec<String>>,
+        enable: bool,
+    },
+    VcpPrefetch {
+        ticket: u64,
+        display_revision: u64,
+        device_id: String,
+        binding: Arc<AtomicBool>,
+    },
     Quit,
 }
 struct Work {
@@ -623,12 +639,20 @@ impl PropertyUpdate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PropertyOrigin {
+    Editor(HWND),
+    TrayPopup(HWND),
+    Background,
+}
+
 struct PropertyActivity {
     ticket: u64,
     binding: Arc<AtomicBool>,
-    editor: HWND,
+    origin: PropertyOrigin,
     device_id: String,
     is_write: bool,
+    is_vcp_recover: bool,
 }
 
 struct DisplayActionHotkeySave {
@@ -689,6 +713,20 @@ enum Report {
         display_revision: u64,
         generation: u64,
         result: Result<BrightnessSnapshot, String>,
+        hdr_states: Vec<sog::native::HdrDisplayState>,
+    },
+    HdrToggled {
+        #[allow(dead_code)]
+        target_ids: Option<Vec<String>>,
+        enable: bool,
+        result: Result<sog::native::HdrToggleReport, String>,
+    },
+    VcpPrefetched {
+        ticket: u64,
+        display_revision: u64,
+        device_id: String,
+        binding: Arc<AtomicBool>,
+        update: vcp_editor::Update,
     },
     LocalInventory {
         request: u64,
@@ -909,8 +947,12 @@ struct App {
     pending_import: Option<(u64, twinkle_import::ImportPreview)>,
     vcp_editor: HWND,
     vcp_cache: BTreeMap<String, vcp_editor::Update>,
+    vcp_prefetch_queue: VecDeque<String>,
+    vcp_prefetch_active: Option<(u64, String, u64, Arc<AtomicBool>)>,
     sdr_editor: HWND,
     property_activity: Option<PropertyActivity>,
+    hdr_states: Vec<sog::native::HdrDisplayState>,
+    hdr_pending: bool,
     vcp_hotkey_editor: HWND,
     display_action_hotkey_registrations: Vec<(Hotkey, i32)>,
     display_action_hotkey_save: Option<DisplayActionHotkeySave>,
@@ -922,6 +964,8 @@ struct App {
     tray_contents: Option<tray_popup::Contents>,
     system_theme_pending: Option<SystemThemeSource>,
     brightness_snapshot_pending: Option<(u64, u64)>,
+    snapshot_refresh_pending: bool,
+    display_power_status: Option<u32>,
     brightness_targets: Vec<String>,
     local_command: Option<LocalCommand>,
     local_request: u64,
@@ -1014,14 +1058,18 @@ struct App {
 }
 
 const HDR_TOGGLE_SETTLE_MS: u64 = 4_000;
+const GUID_SESSION_DISPLAY_STATUS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
 fn is_own_hdr_toggle(
     phase: &str,
     hdr_off_active: bool,
+    hdr_pending: bool,
     hdr_toggle_until_tick: u64,
     now: u64,
 ) -> bool {
-    now < hdr_toggle_until_tick
+    hdr_pending
+        || now < hdr_toggle_until_tick
         || (hdr_off_active && matches!(phase, "darkening" | "restoring" | "measuring"))
 }
 
@@ -1030,6 +1078,7 @@ impl App {
         is_own_hdr_toggle(
             self.phase,
             self.saved.hdr_off || self.dark_hdr_off,
+            self.hdr_pending,
             self.hdr_toggle_until_tick,
             now,
         )
@@ -1064,10 +1113,320 @@ impl App {
         self.tray_contents = None;
         self.brightness_targets.clear();
         self.vcp_cache.clear();
+        self.vcp_prefetch_queue.clear();
+        if let Some((_, _, _, binding)) = &self.vcp_prefetch_active {
+            binding.store(false, Ordering::Release);
+        }
         clear_pending_slider_brightness(self);
         self.display_revision = self.display_revision.wrapping_add(1);
         self.profile_reconcile = true;
     }
+}
+
+fn vcp_cache_key(device_id: &str) -> String {
+    let stripped = if let Some((prefix, rest)) = device_id.split_once(':') {
+        if prefix.eq_ignore_ascii_case("ddc") || prefix.eq_ignore_ascii_case("hdr") {
+            rest
+        } else {
+            device_id
+        }
+    } else {
+        device_id
+    };
+    stripped.to_ascii_lowercase()
+}
+
+fn hdr_summary(states: &[sog::native::HdrDisplayState]) -> (bool, bool) {
+    let supported = states.iter().any(|state| state.supported);
+    let enabled = states.iter().any(|state| state.supported && state.enabled);
+    (supported, enabled)
+}
+
+fn apply_vcp_cache_update(
+    cache: &mut BTreeMap<String, vcp_editor::Update>,
+    device_id: &str,
+    update: &vcp_editor::Update,
+    was_recover: bool,
+) {
+    let key = vcp_cache_key(device_id);
+    if !update.pending.is_empty() {
+        cache.clear();
+        cache.insert(key, update.clone());
+    } else if update.report.is_err() {
+        cache.remove(&key);
+    } else {
+        if was_recover
+            || cache
+                .values()
+                .any(|entry| !entry.pending.is_empty() || entry.writable.is_empty())
+        {
+            cache.clear();
+        }
+        cache.insert(key, update.clone());
+    }
+}
+
+fn is_vcp_candidate_id(device_id: &str, test_mode: bool) -> bool {
+    if test_mode
+        && (device_id.eq_ignore_ascii_case("sim-external")
+            || device_id.eq_ignore_ascii_case("ddc:sim-external"))
+    {
+        return true;
+    }
+    device_id.strip_prefix("ddc:").is_some_and(valid_display_id)
+}
+
+fn enqueue_vcp_prefetch(s: &mut App, snapshot: &BrightnessSnapshot) {
+    for device in &snapshot.inventory.devices {
+        if device.kind != Kind::External || !is_vcp_candidate_id(&device.id, s.opts.test) {
+            continue;
+        }
+        let key = vcp_cache_key(&device.id);
+        if s.vcp_cache.contains_key(&key) {
+            continue;
+        }
+        if s.vcp_prefetch_active
+            .as_ref()
+            .is_some_and(|(_, active_id, _, _)| vcp_cache_key(active_id) == key)
+        {
+            continue;
+        }
+        if s.vcp_prefetch_queue
+            .iter()
+            .any(|queued| vcp_cache_key(queued) == key)
+        {
+            continue;
+        }
+        s.vcp_prefetch_queue.push_back(device.id.clone());
+    }
+}
+
+fn pump_vcp_prefetch() {
+    let work = state(|s| {
+        if !s.ready
+            || s.exiting
+            || s.saving
+            || s.capture
+            || s.phase != "light"
+            || s.property_activity.is_some()
+            || s.vcp_prefetch_active.is_some()
+            || s.pending_brightness.is_some()
+            || !s.overlay.0.is_null()
+            || s.physical_request.is_some()
+            || s.desired
+        {
+            return None;
+        }
+        while let Some(device_id) = s.vcp_prefetch_queue.pop_front() {
+            if s.vcp_cache.contains_key(&vcp_cache_key(&device_id)) {
+                continue;
+            }
+            let ticket = NEXT_VCP_PREFETCH_TICKET.fetch_add(1, Ordering::Relaxed);
+            let display_revision = s.display_revision;
+            let binding = Arc::new(AtomicBool::new(true));
+            s.vcp_prefetch_active = Some((
+                ticket,
+                device_id.clone(),
+                display_revision,
+                Arc::clone(&binding),
+            ));
+            return Some((
+                s.work.clone(),
+                Work {
+                    requested_at: Instant::now(),
+                    op: Operation::VcpPrefetch {
+                        ticket,
+                        display_revision,
+                        device_id,
+                        binding,
+                    },
+                    cfg: s.saved.clone(),
+                    generation: s.generation.load(Ordering::Acquire),
+                    brightness: None,
+                    profile_executable: None,
+                    property: None,
+                },
+            ));
+        }
+        None
+    })
+    .flatten();
+    if let Some((tx, command)) = work {
+        if tx.send(command).is_err() {
+            state(|s| s.vcp_prefetch_active = None);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_monitor_detail_state(
+    device_id: &str,
+    display_name: String,
+    channel: String,
+    can_vcp: bool,
+    hdr: Option<&sog::native::HdrDisplayState>,
+    hdr_pending: bool,
+    cached: Option<&vcp_editor::Update>,
+    loading: bool,
+    busy: bool,
+    status_override: Option<&str>,
+) -> tray_popup::MonitorDetailState {
+    let mut contrast = None;
+    let mut volume = None;
+    let mut input_source = None;
+    let mut pending_recovery = false;
+
+    if let Some(update) = cached {
+        pending_recovery = !update.pending.is_empty();
+        if let Ok(report) = &update.report {
+            if let Some(reading) = report
+                .readbacks
+                .iter()
+                .find(|entry| entry.code == 0x12)
+                .and_then(|entry| entry.value.as_ref().ok())
+            {
+                if let Some(max) = reading.maximum.filter(|&m| m > 0) {
+                    contrast = Some(tray_popup::VcpSliderState {
+                        code: 0x12,
+                        current: reading.current.min(max),
+                        maximum: max,
+                        writable: update.writable.contains(&0x12),
+                    });
+                }
+            }
+            if let Some(reading) = report
+                .readbacks
+                .iter()
+                .find(|entry| entry.code == 0x62)
+                .and_then(|entry| entry.value.as_ref().ok())
+            {
+                if let Some(max) = reading.maximum.filter(|&m| m > 0) {
+                    volume = Some(tray_popup::VcpSliderState {
+                        code: 0x62,
+                        current: reading.current.min(max),
+                        maximum: max,
+                        writable: update.writable.contains(&0x62),
+                    });
+                }
+            }
+            if let Some(values) = report
+                .advertised
+                .iter()
+                .find(|feature| feature.code == 0x60)
+                .and_then(|feature| feature.values.as_ref())
+                .filter(|values| !values.is_empty())
+            {
+                let current = report
+                    .readbacks
+                    .iter()
+                    .find(|entry| entry.code == 0x60)
+                    .and_then(|entry| entry.value.as_ref().ok())
+                    .map(|reading| reading.current);
+                let options = values
+                    .iter()
+                    .take(6)
+                    .map(|&code| {
+                        let code = u32::from(code);
+                        (code, vcp_editor::mccs_input_short_label(code))
+                    })
+                    .collect();
+                input_source = Some(tray_popup::InputSourceState {
+                    current,
+                    options,
+                    writable: update.writable.contains(&0x60),
+                });
+            }
+        }
+    }
+
+    let hdr_supported = hdr.is_some_and(|state| state.supported);
+    let hdr_enabled = hdr.is_some_and(|state| state.supported && state.enabled);
+    let status = if let Some(msg) = status_override.filter(|msg| !msg.is_empty()) {
+        msg.to_owned()
+    } else if loading {
+        t("正在读取显示器属性…", "Reading monitor properties…").into()
+    } else if busy {
+        t("正在应用更改…", "Applying changes…").into()
+    } else if let Some(update) = cached {
+        if !update.message.is_empty() {
+            update.message.clone()
+        } else if let Err(error) = &update.report {
+            error.clone()
+        } else {
+            t("已就绪", "Ready").into()
+        }
+    } else if !can_vcp && hdr_supported {
+        t("支持 HDR 与 SDR 白级调节", "Supports HDR & SDR white level").into()
+    } else {
+        String::new()
+    };
+
+    tray_popup::MonitorDetailState {
+        device_id: device_id.to_owned(),
+        display_name,
+        channel,
+        loading,
+        busy,
+        can_vcp,
+        hdr_supported,
+        hdr_enabled,
+        hdr_pending,
+        contrast,
+        volume,
+        input_source,
+        pending_recovery,
+        status,
+    }
+}
+
+fn monitor_detail_from_app(
+    s: &App,
+    device_id: &str,
+    cached_override: Option<&vcp_editor::Update>,
+    loading: bool,
+    busy: bool,
+    status_override: Option<&str>,
+) -> tray_popup::MonitorDetailState {
+    let key = vcp_cache_key(device_id);
+    let display = s.tray_contents.as_ref().and_then(|contents| {
+        contents
+            .displays
+            .iter()
+            .find(|item| vcp_cache_key(&item.id) == key || item.id.eq_ignore_ascii_case(device_id))
+    });
+    let hdr = s
+        .hdr_states
+        .iter()
+        .find(|state| sog::native::same_hdr_display(device_id, &state.display_id));
+    let display_name = display
+        .map(|d| d.name.clone())
+        .or_else(|| hdr.map(|h| h.name.clone()))
+        .unwrap_or_else(|| device_id.to_owned());
+    let channel = display.map(|d| d.channel.clone()).unwrap_or_else(|| {
+        if hdr.is_some_and(|h| h.enabled) {
+            t("HDR · SDR 白级", "HDR · SDR White").into()
+        } else if device_id.starts_with("ddc:") {
+            "DDC/CI".into()
+        } else {
+            "WMI".into()
+        }
+    });
+    let can_vcp = display
+        .map(|d| d.can_vcp)
+        .unwrap_or_else(|| is_vcp_candidate_id(device_id, s.opts.test));
+    let cached = cached_override.or_else(|| s.vcp_cache.get(&key));
+    build_monitor_detail_state(
+        device_id,
+        display_name,
+        channel,
+        can_vcp,
+        hdr,
+        s.hdr_pending,
+        cached,
+        loading,
+        busy,
+        status_override,
+    )
 }
 
 pub(crate) unsafe fn vcp_editor_closed(hwnd: HWND) {
@@ -1092,7 +1451,7 @@ pub(crate) fn vcp_hotkey_editor_closed(hwnd: HWND) {
 }
 
 pub(crate) fn cached_vcp_update(device_id: &str) -> Option<vcp_editor::Update> {
-    state(|s| s.vcp_cache.get(device_id).cloned()).flatten()
+    state(|s| s.vcp_cache.get(&vcp_cache_key(device_id)).cloned()).flatten()
 }
 
 pub(crate) unsafe fn submit_vcp_editor(
@@ -1103,7 +1462,7 @@ pub(crate) unsafe fn submit_vcp_editor(
         return Err("高级显示属性窗口已经关闭".into());
     }
     submit_property(
-        hwnd,
+        PropertyOrigin::Editor(hwnd),
         command.ticket,
         command.device_id,
         PropertyAction::Vcp(vcp_worker::Action::Editor(command.request)),
@@ -1127,11 +1486,16 @@ pub(crate) fn submit_sdr_editor(
     if !state(|s| s.sdr_editor == hwnd).unwrap_or(false) {
         return Err("SDR 白级窗口已经关闭".into());
     }
-    submit_property(hwnd, ticket, device_id, PropertyAction::Sdr(action))
+    submit_property(
+        PropertyOrigin::Editor(hwnd),
+        ticket,
+        device_id,
+        PropertyAction::Sdr(action),
+    )
 }
 
 fn submit_property(
-    editor: HWND,
+    origin: PropertyOrigin,
     ticket: u64,
     device_id: String,
     action: PropertyAction,
@@ -1149,13 +1513,22 @@ fn submit_property(
         {
             return Err::<_, String>("请先完成屏幕切换或保存，再调整高级属性".into());
         }
+        let is_write = action.is_write();
+        let is_vcp_recover = matches!(
+            &action,
+            PropertyAction::Vcp(vcp_worker::Action::Editor(vcp_editor::Request::Recover))
+        );
+        if is_write && matches!(&action, PropertyAction::Vcp(_)) {
+            s.vcp_cache.remove(&vcp_cache_key(&device_id));
+        }
         let binding = Arc::new(AtomicBool::new(true));
         s.property_activity = Some(PropertyActivity {
             ticket,
             binding: Arc::clone(&binding),
-            editor,
+            origin,
             device_id: device_id.clone(),
-            is_write: action.is_write(),
+            is_write,
+            is_vcp_recover,
         });
         s.phase = "property";
         Ok((
@@ -2610,6 +2983,9 @@ impl<B: Backend> Backend for Presented<B> {
     fn configure_brightness(&mut self, cfg: &Config) {
         self.inner.configure_brightness(cfg);
     }
+    fn set_active_generation(&mut self, expected: Option<u64>) {
+        self.inner.set_active_generation(expected);
+    }
     fn scan(&mut self) -> Result<Inventory, String> {
         self.inner.scan()
     }
@@ -2744,7 +3120,7 @@ impl<B: Backend> Backend for Presented<B> {
         }
     }
     fn present(&mut self, dark: bool, hidden: bool) -> Result<(), String> {
-        if self.op == Operation::Measure {
+        if matches!(self.op, Operation::Measure) {
             return Ok(());
         }
         let current = || self.generation.load(Ordering::Acquire) == self.command_generation;
@@ -2855,6 +3231,27 @@ fn apply_brightness_command<B: Backend>(
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<BrightnessOperationResult, String> {
     apply_brightness(backend, cfg, command, 0, None, current)
+}
+
+fn hdr_disable_blocked_by_sdr_recovery(
+    dir: &Path,
+    target_ids: Option<&[String]>,
+) -> Result<bool, String> {
+    let manual = sdr_white::pending_display(dir)?;
+    let automatic = pending_automatic_sdr(dir)?;
+    let matches_target = |pending_id: &str| match target_ids {
+        Some(ids) => {
+            let raw_pending = pending_id
+                .split_once(':')
+                .filter(|(p, _)| p.eq_ignore_ascii_case("hdr") || p.eq_ignore_ascii_case("ddc"))
+                .map_or(pending_id, |(_, rest)| rest);
+            ids.iter()
+                .any(|target| sog::native::same_hdr_display(target, raw_pending))
+        }
+        None => true,
+    };
+    Ok(manual.as_deref().is_some_and(matches_target)
+        || automatic.iter().any(|id| matches_target(id)))
 }
 
 fn pending_automatic_sdr(dir: &Path) -> Result<Vec<String>, String> {
@@ -3440,17 +3837,22 @@ fn worker<B: Backend + PhysicalBackend>(
                 Ok(engine) if engine.has_pending_recovery() => {
                     Err("模拟熄屏尚未恢复，暂缓空闲亮度操作".into())
                 }
-                Ok(engine) => match request.action {
-                    IdleAction::Enter => idle_restore::enter(
-                        &mut engine.backend.inner,
-                        &opts.dir,
-                        &command.cfg,
-                        &current,
-                    ),
-                    IdleAction::Restore => {
-                        idle_restore::restore(&mut engine.backend.inner, &opts.dir, &current)
+                Ok(engine) => {
+                    engine
+                        .backend
+                        .set_active_generation(Some(command.generation));
+                    match request.action {
+                        IdleAction::Enter => idle_restore::enter(
+                            &mut engine.backend.inner,
+                            &opts.dir,
+                            &command.cfg,
+                            &current,
+                        ),
+                        IdleAction::Restore => {
+                            idle_restore::restore(&mut engine.backend.inner, &opts.dir, &current)
+                        }
                     }
-                },
+                }
             };
             wake(
                 &sender,
@@ -3533,6 +3935,88 @@ fn worker<B: Backend + PhysicalBackend>(
             );
             continue;
         }
+        if let Operation::ToggleHdr { target_ids, enable } = command.op {
+            let current = || generation.load(Ordering::Acquire) == command.generation;
+            let result = if !current() {
+                Err("HDR 切换已被新指令取消".into())
+            } else {
+                match &engine {
+                    Err(error) => Err(error.clone()),
+                    Ok(engine) if engine.has_pending_recovery() => {
+                        Err("存在未完成的模拟熄屏恢复记录，请先完成恢复".into())
+                    }
+                    Ok(_) => (|| {
+                        if !enable
+                            && hdr_disable_blocked_by_sdr_recovery(
+                                &opts.dir,
+                                target_ids.as_deref(),
+                            )?
+                        {
+                            return Err("存在未恢复的 SDR 白级记录，请先恢复后再关闭 HDR".into());
+                        }
+                        sog::native::set_hdr_state(
+                            target_ids.as_deref(),
+                            enable,
+                            opts.restrict_id.as_deref(),
+                            opts.test,
+                            &current,
+                        )
+                    })(),
+                }
+            };
+            wake(
+                &sender,
+                owner,
+                Report::HdrToggled {
+                    target_ids,
+                    enable,
+                    result,
+                },
+            );
+            continue;
+        }
+        if let Operation::VcpPrefetch {
+            ticket,
+            display_revision,
+            device_id,
+            binding,
+        } = command.op
+        {
+            let engine_blocked = match &engine {
+                Ok(engine) => engine.has_pending_recovery(),
+                Err(_) => true,
+            };
+            let skip = engine_blocked
+                || !binding.load(Ordering::Acquire)
+                || generation.load(Ordering::Acquire) != command.generation;
+            let update = if skip {
+                vcp_editor::Update {
+                    report: Err("预读已取消".into()),
+                    writable: Vec::new(),
+                    pending: Vec::new(),
+                    message: String::new(),
+                }
+            } else {
+                let request = vcp_worker::Request {
+                    device_id: device_id.clone(),
+                    request: vcp_worker::Action::Editor(vcp_editor::Request::Refresh),
+                    binding: Arc::clone(&binding),
+                };
+                vcp.handle(&request)
+            };
+            wake(
+                &sender,
+                owner,
+                Report::VcpPrefetched {
+                    ticket,
+                    display_revision,
+                    device_id,
+                    binding,
+                    update,
+                },
+            );
+            continue;
+        }
         if let Operation::BrightnessSnapshot(id) | Operation::LocalInventory(id) = command.op {
             if opts.test && matches!(command.op, Operation::BrightnessSnapshot(_)) {
                 if let Some(ms) = fs::read_to_string(opts.dir.join("brightness-scan-delay-ms"))
@@ -3547,6 +4031,9 @@ fn worker<B: Backend + PhysicalBackend>(
                     if !engine.has_pending_recovery()
                         && generation.load(Ordering::Acquire) == command.generation =>
                 {
+                    engine
+                        .backend
+                        .set_active_generation(Some(command.generation));
                     brightness_inventory(&mut engine.backend, &command.cfg).map(|mut snapshot| {
                         if matches!(command.op, Operation::BrightnessSnapshot(_)) {
                             snapshot.exclude_manual_sdr(sdr_white::pending_display(&opts.dir));
@@ -3563,10 +4050,13 @@ fn worker<B: Backend + PhysicalBackend>(
                     result: result.map(|snapshot| snapshot.inventory),
                 }
             } else {
+                let hdr_states = sog::native::hdr_states(opts.restrict_id.as_deref(), opts.test)
+                    .unwrap_or_default();
                 Report::BrightnessSnapshot {
                     display_revision: id,
                     generation: command.generation,
                     result,
+                    hdr_states,
                 }
             };
             wake(&sender, owner, report);
@@ -3588,6 +4078,9 @@ fn worker<B: Backend + PhysicalBackend>(
                 })
                 .map(Some),
                 Ok(engine) => {
+                    engine
+                        .backend
+                        .set_active_generation(Some(command.generation));
                     let pending_power = pending_ddc_recovery(&opts.dir);
                     match pending_power {
                         Err(error) => Err(error),
@@ -3649,13 +4142,16 @@ fn worker<B: Backend + PhysicalBackend>(
             );
             continue;
         }
-        if command.op == Operation::Profile {
+        if matches!(command.op, Operation::Profile) {
             let result = match &mut engine {
                 Err(error) => Err(error.clone()),
                 Ok(engine) if engine.has_pending_recovery() => {
                     Err("存在未完成的模拟熄屏恢复记录，暂不切换应用亮度规则".into())
                 }
                 Ok(engine) => (|| {
+                    engine
+                        .backend
+                        .set_active_generation(Some(command.generation));
                     let profiles = if command.profile_executable.is_some() {
                         profile::load(&opts.dir)?
                     } else {
@@ -3697,12 +4193,13 @@ fn worker<B: Backend + PhysicalBackend>(
             );
             continue;
         }
-        if command.op != Operation::Quit && generation.load(Ordering::Acquire) != command.generation
+        if !matches!(command.op, Operation::Quit)
+            && generation.load(Ordering::Acquire) != command.generation
         {
             continue;
         }
         let alive = || generation.load(Ordering::Acquire) == command.generation;
-        if command.op == Operation::Dark && !opts.test {
+        if matches!(command.op, Operation::Dark) && !opts.test {
             unsafe {
                 let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
             }
@@ -3716,7 +4213,10 @@ fn worker<B: Backend + PhysicalBackend>(
                 Err(error) => Err(error.clone()),
                 Ok(engine) => {
                     engine.backend.command_generation = command.generation;
-                    engine.backend.op = command.op;
+                    engine
+                        .backend
+                        .set_active_generation(Some(command.generation));
+                    engine.backend.op = command.op.clone();
                     engine.backend.reveal_on_write = false;
                     engine.backend.reveal_delay = 0;
                     match command.brightness.as_ref() {
@@ -3768,10 +4268,10 @@ fn worker<B: Backend + PhysicalBackend>(
             Err(e) => Err(e.clone()),
             Ok(engine) => {
                 engine.backend.command_generation = command.generation;
-                engine.backend.op = command.op;
-                engine.backend.reveal_on_write = command.op == Operation::Light
+                engine.backend.op = command.op.clone();
+                engine.backend.reveal_on_write = matches!(command.op, Operation::Light)
                     && command.cfg.restore_mode == RestoreMode::Ready;
-                engine.backend.reveal_delay = if command.op == Operation::Light
+                engine.backend.reveal_delay = if matches!(command.op, Operation::Light)
                     && command.cfg.restore_mode == RestoreMode::Delay
                 {
                     command.cfg.delay_ms
@@ -3779,18 +4279,35 @@ fn worker<B: Backend + PhysicalBackend>(
                     0
                 };
                 match command.op {
-                    Operation::Dark => engine.dark(&command.cfg, alive),
-                    Operation::Light => engine.light(alive),
-                    Operation::Quit => recover_display_baselines(
-                        engine,
-                        &profile_recovery,
-                        &profile_sdr,
-                        &opts.dir,
-                    ),
+                    Operation::Dark => {
+                        engine
+                            .backend
+                            .set_active_generation(Some(command.generation));
+                        engine.dark(&command.cfg, alive)
+                    }
+                    Operation::Light => {
+                        engine
+                            .backend
+                            .set_active_generation(Some(command.generation));
+                        engine.light(alive)
+                    }
+                    Operation::Quit => {
+                        engine.backend.set_active_generation(None);
+                        recover_display_baselines(
+                            engine,
+                            &profile_recovery,
+                            &profile_sdr,
+                            &opts.dir,
+                        )
+                    }
                     Operation::Measure => {
                         let cfg = measurement_config(&command.cfg);
+                        engine
+                            .backend
+                            .set_active_generation(Some(command.generation));
                         let dark = engine.dark(&cfg, alive);
                         // Even a superseded or failed measurement must restore its baseline.
+                        engine.backend.set_active_generation(None);
                         let light = engine.light_after_measure(|| true);
                         if opts.isolated {
                             let trace = serde_json::json!({
@@ -3825,11 +4342,13 @@ fn worker<B: Backend + PhysicalBackend>(
                     Operation::Profile => unreachable!("profile is handled above"),
                     Operation::Idle(_) => unreachable!("idle brightness is handled above"),
                     Operation::Property => unreachable!("display properties are handled above"),
+                    Operation::ToggleHdr { .. } => unreachable!("HDR toggle is handled above"),
+                    Operation::VcpPrefetch { .. } => unreachable!("VCP prefetch is handled above"),
                 }
             }
         };
         let pending = engine.as_ref().is_ok_and(|e| e.has_pending_recovery())
-            || (command.op == Operation::Quit
+            || (matches!(command.op, Operation::Quit)
                 && (idle_restore::pending(&opts.dir) || profile_recovery_pending(&opts.dir)));
         if !pending && !opts.test {
             unsafe {
@@ -3840,7 +4359,7 @@ fn worker<B: Backend + PhysicalBackend>(
             // Observation runs after the operation; never delay presentation.
             let trace = serde_json::json!({
                 "generation": command.generation,
-                "operation": if command.op == Operation::Dark { "dark" } else { "light" },
+                "operation": if matches!(command.op, Operation::Dark) { "dark" } else { "light" },
                 "outcome": result.as_ref().ok(), "error": result.as_ref().err(),
                 "pending": pending,
                 "requested_to_complete_ms": command.requested_at.elapsed().as_secs_f64() * 1000.0
@@ -4164,25 +4683,42 @@ fn display_readings(snapshot: &BrightnessSnapshot, cfg: &Config) -> Vec<p::Displ
         .collect()
 }
 
-fn tray_contents(snapshot: &BrightnessSnapshot, cfg: &Config) -> tray_popup::Contents {
+fn tray_contents(
+    snapshot: &BrightnessSnapshot,
+    cfg: &Config,
+    hdr_states: &[sog::native::HdrDisplayState],
+    test_mode: bool,
+) -> tray_popup::Contents {
     let locale = i18n::resolve(cfg.language);
     let displays: Vec<_> = snapshot
         .inventory
         .devices
         .iter()
         .filter(|device| cfg.show_in_tray(&device.id))
-        .map(|device| tray_popup::Display {
-            id: device.id.clone(),
-            name: device.name.clone(),
-            channel: if snapshot.sdr.contains_key(&device.id) {
-                tr(locale, "HDR · SDR 白级", "HDR · SDR White").into()
-            } else if device.kind == Kind::Internal {
-                "WMI".into()
-            } else {
-                "DDC/CI".into()
-            },
-            percent: BrightnessValue::from(device)
-                .percent_with(snapshot.calibration(cfg, &device.id)),
+        .map(|device| {
+            let hdr = hdr_states
+                .iter()
+                .find(|state| sog::native::same_hdr_display(&device.id, &state.display_id));
+            let hdr_supported = hdr.is_some_and(|state| state.supported);
+            let hdr_enabled = hdr.is_some_and(|state| state.supported && state.enabled);
+            let can_vcp =
+                device.kind == Kind::External && is_vcp_candidate_id(&device.id, test_mode);
+            tray_popup::Display {
+                id: device.id.clone(),
+                name: device.name.clone(),
+                channel: if snapshot.sdr.contains_key(&device.id) {
+                    tr(locale, "HDR · SDR 白级", "HDR · SDR White").into()
+                } else if device.kind == Kind::Internal {
+                    "WMI".into()
+                } else {
+                    "DDC/CI".into()
+                },
+                percent: BrightnessValue::from(device)
+                    .percent_with(snapshot.calibration(cfg, &device.id)),
+                can_vcp,
+                hdr_supported,
+                hdr_enabled,
+            }
         })
         .collect();
     let message = if displays.is_empty() && !snapshot.inventory.devices.is_empty() {
@@ -4251,6 +4787,7 @@ unsafe fn refresh(force: bool) {
         tray_popup::set_linked(popup, cfg.brightness_linked);
         tray_popup::set_automation_enabled(popup, automation_enabled);
         tray_popup::set_gamma_dim_enabled(popup, cfg.gamma_dim.enabled);
+        tray_popup::set_simulated_dark(popup, dark);
         tray_popup::set_theme(popup, cfg.theme, None);
         if prev_locale != next_locale {
             tray_popup::refresh_locale(popup);
@@ -4856,6 +5393,29 @@ unsafe fn show_settings() {
     publish();
 }
 
+fn tray_contents_when_busy(
+    phase: &str,
+    cached: Option<&tray_popup::Contents>,
+) -> tray_popup::Contents {
+    let message = match phase {
+        "recovery_failed" => "上次恢复未完成，点击「模拟熄屏」重试恢复",
+        "brightness" | "brightness_transition" => "正在同步亮度…",
+        "dark" => "模拟熄屏中，恢复后可调节亮度",
+        _ => "屏幕正在切换，恢复后可重新打开亮度面板",
+    };
+    let displays = if phase == "dark" {
+        Vec::new()
+    } else {
+        cached
+            .map(|contents| contents.displays.clone())
+            .unwrap_or_default()
+    };
+    tray_popup::Contents {
+        displays,
+        message: message.into(),
+    }
+}
+
 unsafe fn show_tray_popup(toggle: bool) {
     let Some((exiting, importing)) = state(|s| (s.exiting, !s.import_editor.0.is_null())) else {
         return;
@@ -4893,10 +5453,7 @@ unsafe fn show_tray_popup(toggle: bool) {
             return None;
         }
         if !s.can_read_brightness_snapshot() {
-            return Some(tray_popup::Contents {
-                message: "屏幕正在切换，恢复后可重新打开亮度面板".into(),
-                ..tray_popup::Contents::default()
-            });
+            return Some(tray_contents_when_busy(s.phase, s.tray_contents.as_ref()));
         }
         let mut contents = s.tray_contents.clone();
         if let Err(error) = s.queue_brightness_snapshot() {
@@ -4912,8 +5469,20 @@ unsafe fn show_tray_popup(toggle: bool) {
 }
 
 unsafe fn open_tray_popup(contents: &tray_popup::Contents) {
-    let Some((owner, cfg, test, test_dir, presets, theme_pending)) = state(|s| {
+    let Some((
+        owner,
+        cfg,
+        test,
+        test_dir,
+        presets,
+        theme_pending,
+        hdr_supported,
+        hdr_enabled,
+        hdr_pending,
+        simulated_dark,
+    )) = state(|s| {
         (!s.exiting && s.import_editor.0.is_null()).then(|| {
+            let (hdr_supported, hdr_enabled) = hdr_summary(&s.hdr_states);
             (
                 s.owner,
                 s.draft.clone(),
@@ -4921,10 +5490,15 @@ unsafe fn open_tray_popup(contents: &tray_popup::Contents) {
                 s.opts.test.then(|| s.opts.dir.clone()),
                 s.brightness_presets.clone(),
                 s.system_theme_pending.is_some(),
+                hdr_supported,
+                hdr_enabled,
+                s.hdr_pending,
+                s.desired,
             )
         })
     })
-    .flatten() else {
+    .flatten()
+    else {
         return;
     };
     let system_dark = theme::system_dark(test_dir.as_deref());
@@ -4939,6 +5513,10 @@ unsafe fn open_tray_popup(contents: &tray_popup::Contents) {
             automation_enabled: cfg.automation_rules_enabled,
             inline_controls: cfg.tray_inline_controls,
             gamma_dim_enabled: cfg.gamma_dim.enabled,
+            hdr_supported,
+            hdr_enabled,
+            hdr_pending,
+            simulated_dark,
             windows_dark: system_dark,
             theme_pending,
             wheel_step: cfg.tray_wheel_step,
@@ -4951,6 +5529,281 @@ unsafe fn open_tray_popup(contents: &tray_popup::Contents) {
             }
         }
         Err(error) => feedback(format!("托盘亮度面板打开失败：{error}")),
+    }
+}
+
+unsafe fn refresh_open_tray_detail(
+    popup: HWND,
+    cached_override: Option<&vcp_editor::Update>,
+    status_override: Option<&str>,
+) {
+    if !IsWindow(popup).as_bool() {
+        return;
+    }
+    let Some(active_id) = tray_popup::active_detail_device(popup) else {
+        return;
+    };
+    let detail = state(|s| {
+        if s.tray_popup != popup {
+            return None;
+        }
+        let key = vcp_cache_key(&active_id);
+        let busy = s
+            .property_activity
+            .as_ref()
+            .is_some_and(|act| vcp_cache_key(&act.device_id) == key);
+        let prefetching = s
+            .vcp_prefetch_active
+            .as_ref()
+            .is_some_and(|(_, id, _, _)| vcp_cache_key(id) == key);
+        let loading =
+            cached_override.is_none() && !s.vcp_cache.contains_key(&key) && (busy || prefetching);
+        Some(monitor_detail_from_app(
+            s,
+            &active_id,
+            cached_override,
+            loading,
+            busy,
+            status_override,
+        ))
+    })
+    .flatten();
+    if let Some(detail) = detail {
+        tray_popup::update_detail(popup, detail);
+    }
+}
+
+unsafe fn request_hdr_toggle(target_ids: Option<Vec<String>>, enable: bool) {
+    let now = GetTickCount64();
+    let dispatch = state(|s| {
+        if !s.ready
+            || s.exiting
+            || s.hdr_pending
+            || s.phase != "light"
+            || !s.overlay.0.is_null()
+            || s.physical_request.is_some()
+        {
+            return None;
+        }
+        let (supported, enabled) = hdr_summary(&s.hdr_states);
+        s.hdr_pending = true;
+        s.hdr_toggle_until_tick = s
+            .hdr_toggle_until_tick
+            .max(now.saturating_add(HDR_TOGGLE_SETTLE_MS));
+        Some((
+            s.work.clone(),
+            Work {
+                requested_at: Instant::now(),
+                op: Operation::ToggleHdr { target_ids, enable },
+                cfg: s.saved.clone(),
+                generation: s.generation.load(Ordering::Acquire),
+                brightness: None,
+                profile_executable: None,
+                property: None,
+            },
+            s.tray_popup,
+            supported,
+            enabled,
+        ))
+    })
+    .flatten();
+    let Some((tx, command, popup, supported, enabled)) = dispatch else {
+        return;
+    };
+    let pending_msg = if enable {
+        t("正在开启 HDR…", "Enabling HDR…")
+    } else {
+        t("正在关闭 HDR…", "Disabling HDR…")
+    };
+    if IsWindow(popup).as_bool() {
+        tray_popup::set_hdr_state(popup, supported, enabled, true, Some(pending_msg));
+        refresh_open_tray_detail(popup, None, Some(pending_msg));
+    }
+    if tx.send(command).is_err() {
+        state(|s| s.hdr_pending = false);
+        let err = "调光线程已停止，请重启程序";
+        if IsWindow(popup).as_bool() {
+            tray_popup::set_hdr_state(popup, supported, enabled, false, Some(err));
+            refresh_open_tray_detail(popup, None, Some(err));
+        }
+        feedback(err);
+    }
+}
+
+pub(crate) unsafe fn tray_open_monitor_detail(popup: HWND, device_id: &str) {
+    let plan = state(|s| {
+        if s.tray_popup != popup || s.exiting {
+            return None;
+        }
+        let key = vcp_cache_key(device_id);
+        let has_cache = s.vcp_cache.contains_key(&key);
+        let can_vcp = s
+            .tray_contents
+            .as_ref()
+            .and_then(|contents| {
+                contents
+                    .displays
+                    .iter()
+                    .find(|d| vcp_cache_key(&d.id) == key || d.id.eq_ignore_ascii_case(device_id))
+                    .map(|d| d.can_vcp)
+            })
+            .unwrap_or_else(|| is_vcp_candidate_id(device_id, s.opts.test));
+        let prefetching_this = s
+            .vcp_prefetch_active
+            .as_ref()
+            .is_some_and(|(_, id, _, _)| vcp_cache_key(id) == key);
+        let need_fetch = can_vcp && !has_cache;
+        let detail = monitor_detail_from_app(
+            s,
+            device_id,
+            None,
+            need_fetch,
+            need_fetch && !prefetching_this,
+            None,
+        );
+        Some((detail, need_fetch && !prefetching_this))
+    })
+    .flatten();
+    let Some((detail, submit_refresh)) = plan else {
+        return;
+    };
+    tray_popup::show_detail(popup, detail);
+    if submit_refresh {
+        let ticket = NEXT_TRAY_PROPERTY_TICKET.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = submit_property(
+            PropertyOrigin::TrayPopup(popup),
+            ticket,
+            device_id.to_owned(),
+            PropertyAction::Vcp(vcp_worker::Action::Editor(vcp_editor::Request::Refresh)),
+        ) {
+            refresh_open_tray_detail(popup, None, Some(&error));
+        }
+    }
+}
+
+pub(crate) unsafe fn tray_detail_apply_vcp(
+    popup: HWND,
+    device_id: String,
+    code: u8,
+    value: u32,
+    expected_current: Option<u32>,
+) {
+    if !state(|s| s.tray_popup == popup && !s.exiting).unwrap_or(false) {
+        return;
+    }
+    let ticket = NEXT_TRAY_PROPERTY_TICKET.fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = submit_property(
+        PropertyOrigin::TrayPopup(popup),
+        ticket,
+        device_id,
+        PropertyAction::Vcp(vcp_worker::Action::Editor(vcp_editor::Request::Apply {
+            code,
+            value,
+            expected_current,
+            expected_maximum: None,
+        })),
+    ) {
+        refresh_open_tray_detail(popup, None, Some(&error));
+    }
+}
+
+pub(crate) unsafe fn tray_detail_refresh_vcp(popup: HWND, device_id: String) {
+    if !state(|s| s.tray_popup == popup && !s.exiting).unwrap_or(false) {
+        return;
+    }
+    let ticket = NEXT_TRAY_PROPERTY_TICKET.fetch_add(1, Ordering::Relaxed);
+    match submit_property(
+        PropertyOrigin::TrayPopup(popup),
+        ticket,
+        device_id,
+        PropertyAction::Vcp(vcp_worker::Action::Editor(vcp_editor::Request::Refresh)),
+    ) {
+        Ok(()) => refresh_open_tray_detail(popup, None, Some(t("正在刷新读数…", "Refreshing…"))),
+        Err(error) => refresh_open_tray_detail(popup, None, Some(&error)),
+    }
+}
+
+pub(crate) unsafe fn tray_detail_recover_vcp(popup: HWND, device_id: String) {
+    if !state(|s| s.tray_popup == popup && !s.exiting).unwrap_or(false) {
+        return;
+    }
+    let ticket = NEXT_TRAY_PROPERTY_TICKET.fetch_add(1, Ordering::Relaxed);
+    match submit_property(
+        PropertyOrigin::TrayPopup(popup),
+        ticket,
+        device_id,
+        PropertyAction::Vcp(vcp_worker::Action::Editor(vcp_editor::Request::Recover)),
+    ) {
+        Ok(()) => refresh_open_tray_detail(popup, None, Some(t("正在恢复原值…", "Recovering…"))),
+        Err(error) => refresh_open_tray_detail(popup, None, Some(&error)),
+    }
+}
+
+pub(crate) unsafe fn tray_detail_toggle_hdr(popup: HWND, device_id: &str) {
+    let next_enable = state(|s| {
+        if s.tray_popup != popup || s.exiting {
+            return None;
+        }
+        let current = s
+            .hdr_states
+            .iter()
+            .find(|h| sog::native::same_hdr_display(device_id, &h.display_id))
+            .is_some_and(|h| h.supported && h.enabled);
+        Some(!current)
+    })
+    .flatten();
+    if let Some(enable) = next_enable {
+        request_hdr_toggle(Some(vec![device_id.to_owned()]), enable);
+    }
+}
+
+pub(crate) unsafe fn tray_detail_open_full_vcp(popup: HWND, device_id: String) {
+    let status = state(|s| {
+        if s.tray_popup != popup {
+            return None;
+        }
+        if s.exiting || s.saving || s.phase != "light" {
+            return Some(Err(t(
+                "当前有其他操作进行中，请稍后再打开完整属性",
+                "Busy with another operation; try again shortly",
+            )));
+        }
+        Some(Ok(()))
+    })
+    .flatten();
+    match status {
+        Some(Ok(())) => {
+            tray_popup::close(popup);
+            show_settings();
+            show_vcp_editor_for(Some(&device_id));
+        }
+        Some(Err(msg)) => refresh_open_tray_detail(popup, None, Some(msg)),
+        None => {}
+    }
+}
+
+pub(crate) unsafe fn tray_detail_open_sdr(popup: HWND, device_id: String) {
+    let status = state(|s| {
+        if s.tray_popup != popup {
+            return None;
+        }
+        if s.exiting || s.saving || s.phase != "light" {
+            return Some(Err(t(
+                "当前有其他操作进行中，请稍后再打开 SDR 白级",
+                "Busy with another operation; try again shortly",
+            )));
+        }
+        Some(Ok(()))
+    })
+    .flatten();
+    match status {
+        Some(Ok(())) => {
+            tray_popup::close(popup);
+            show_settings();
+            show_sdr_editor_for(Some(&device_id));
+        }
+        Some(Err(msg)) => refresh_open_tray_detail(popup, None, Some(msg)),
+        None => {}
     }
 }
 pub(crate) fn tray_popup_closed(hwnd: HWND) {
@@ -5073,34 +5926,81 @@ pub(crate) unsafe fn queue_tray_brightness(
     command: BrightnessCommand,
     flush_now: bool,
 ) {
-    let owner = state(|s| {
-        if s.tray_popup != hwnd
-            || command.device_ids.is_empty()
+    let result = state(|s| {
+        if s.tray_popup != hwnd {
+            return None;
+        }
+        if command.device_ids.is_empty()
             || !command
                 .device_ids
                 .iter()
                 .all(|id| s.brightness_targets.contains(id) && s.saved.show_in_tray(id))
         {
-            return None;
+            return Some(Err("显示器列表正在刷新，请稍后再调节"));
         }
-        queue_slider_brightness(s, command)
+        match queue_slider_brightness(s, command) {
+            Some(owner) => Some(Ok(owner)),
+            None => Some(Err("当前正在处理其他操作，请稍后再调节")),
+        }
     })
     .flatten();
-    if let Some(owner) = owner {
-        let _ = PostMessageW(
-            owner,
-            WM_TRAY_BRIGHTNESS,
-            WPARAM(usize::from(flush_now)),
-            LPARAM(0),
-        );
+    match result {
+        Some(Ok(owner)) => {
+            let _ = PostMessageW(
+                owner,
+                WM_TRAY_BRIGHTNESS,
+                WPARAM(usize::from(flush_now)),
+                LPARAM(0),
+            );
+        }
+        Some(Err(message)) => {
+            tray_popup::revert_sliders(hwnd, message);
+        }
+        None => {}
+    }
+}
+
+fn should_refresh_on_display_power_status(previous: Option<u32>, current: u32) -> bool {
+    current == 1 && previous.is_some_and(|prev| prev != 1)
+}
+
+unsafe fn schedule_wake_snapshot_refresh() {
+    let displays = sog::native::displays().ok();
+    state(|s| {
+        if let Some(displays) = displays {
+            s.displays = displays;
+        }
+        // Invalidate any in-flight pre-sleep snapshot without clearing cached
+        // tray display rows so the popup remains populated during refresh.
+        s.display_revision = s.display_revision.wrapping_add(1);
+        s.brightness_snapshot_pending = None;
+        s.snapshot_refresh_pending = true;
+    });
+    request_display_snapshot();
+}
+
+unsafe fn flush_pending_snapshot_refresh() {
+    if state(|s| {
+        s.can_read_brightness_snapshot()
+            && (s.snapshot_refresh_pending
+                || (IsWindow(s.tray_popup).as_bool() && s.tray_contents.is_none()))
+    })
+    .unwrap_or(false)
+    {
+        request_display_snapshot();
     }
 }
 
 unsafe fn request_display_snapshot() {
     let error = state(|s| {
-        s.can_read_brightness_snapshot()
-            .then(|| s.queue_brightness_snapshot().err())
-            .flatten()
+        if !s.can_read_brightness_snapshot() {
+            return None;
+        }
+        let err = s.queue_brightness_snapshot().err();
+        if err.is_some() {
+            s.snapshot_refresh_pending = false;
+        }
+        err
     })
     .flatten();
     if let Some(error) = error {
@@ -5988,6 +6888,25 @@ unsafe fn show_screen_off_guide(
     }
 }
 
+fn guide_needed(draft: &Config, saved: &Config, kind: guide_dialog::GuideKind) -> bool {
+    match kind {
+        guide_dialog::GuideKind::Simulated => {
+            !draft.simulated_off_guide_seen && !saved.simulated_off_guide_seen
+        }
+        guide_dialog::GuideKind::Physical => {
+            !draft.physical_off_guide_seen && !saved.physical_off_guide_seen
+        }
+    }
+}
+
+fn mark_guide_seen(draft: &mut Config, saved: &Config, kind: guide_dialog::GuideKind) -> bool {
+    match kind {
+        guide_dialog::GuideKind::Simulated => draft.simulated_off_guide_seen = true,
+        guide_dialog::GuideKind::Physical => draft.physical_off_guide_seen = true,
+    }
+    draft != saved
+}
+
 pub(crate) unsafe fn guide_dialog_finished(
     hwnd: HWND,
     kind: guide_dialog::GuideKind,
@@ -6002,21 +6921,7 @@ pub(crate) unsafe fn guide_dialog_finished(
     if !confirmed {
         return;
     }
-    let changed = state(|s| match kind {
-        guide_dialog::GuideKind::Simulated => {
-            let prev = s.saved.simulated_off_guide_seen;
-            s.saved.simulated_off_guide_seen = true;
-            s.draft.simulated_off_guide_seen = true;
-            !prev
-        }
-        guide_dialog::GuideKind::Physical => {
-            let prev = s.saved.physical_off_guide_seen;
-            s.saved.physical_off_guide_seen = true;
-            s.draft.physical_off_guide_seen = true;
-            !prev
-        }
-    })
-    .unwrap_or(false);
+    let changed = state(|s| mark_guide_seen(&mut s.draft, &s.saved, kind)).unwrap_or(false);
     if changed {
         save_draft();
     }
@@ -6033,7 +6938,9 @@ unsafe fn toggle() {
     let (desired, need_guide) = state(|s| {
         (
             s.desired,
-            !s.desired && !s.opts.test && !s.saved.simulated_off_guide_seen,
+            !s.desired
+                && !s.opts.test
+                && guide_needed(&s.draft, &s.saved, guide_dialog::GuideKind::Simulated),
         )
     })
     .unwrap_or((false, false));
@@ -6072,7 +6979,7 @@ unsafe fn request_physical(key: Option<Hotkey>) {
         (
             !physical_request_available(s),
             !s.opts.test && (s.opts.isolated || s.opts.restrict_id.is_some()),
-            !s.opts.test && !s.saved.physical_off_guide_seen,
+            !s.opts.test && guide_needed(&s.draft, &s.saved, guide_dialog::GuideKind::Physical),
         )
     }) else {
         return;
@@ -6136,6 +7043,9 @@ unsafe fn physical_timer(owner: HWND) {
             feedback("物理熄屏已取消，请松开快捷键后重试");
             return;
         }
+    }
+    if state(|s| s.saving).unwrap_or(false) {
+        return;
     }
     cancel_physical(owner);
     let work = state(|s| {
@@ -6220,7 +7130,8 @@ unsafe fn request(op: Operation, manual: bool) {
             || s.exiting
             || s.physical_request.is_some()
             || matches!(s.phase, "physical" | "property")
-            || (op == Operation::Measure && (s.phase != "light" || s.idle.blocks_brightness()))
+            || (matches!(op, Operation::Measure)
+                && (s.phase != "light" || s.idle.blocks_brightness()))
         {
             return None;
         }
@@ -6236,13 +7147,13 @@ unsafe fn request(op: Operation, manual: bool) {
         }
         let generation = s.generation.fetch_add(1, Ordering::AcqRel) + 1;
         s.hardware_done = false;
-        s.desired = op == Operation::Dark;
-        if op == Operation::Dark {
+        s.desired = matches!(op, Operation::Dark);
+        if matches!(op, Operation::Dark) {
             s.dark_selection = s.saved.selected_displays.clone();
             s.dark_hdr_off = s.saved.hdr_off;
         }
         if matches!(op, Operation::Dark | Operation::Measure) && s.saved.hdr_off
-            || op == Operation::Light && (s.saved.hdr_off || s.dark_hdr_off)
+            || matches!(op, Operation::Light) && (s.saved.hdr_off || s.dark_hdr_off)
         {
             s.hdr_toggle_until_tick = s
                 .hdr_toggle_until_tick
@@ -6260,10 +7171,12 @@ unsafe fn request(op: Operation, manual: bool) {
             Operation::Profile => unreachable!("profile has its own request"),
             Operation::Idle(_) => unreachable!("idle brightness has its own request"),
             Operation::Property => unreachable!("display properties have their own request"),
+            Operation::ToggleHdr { .. } => unreachable!("HDR toggle has its own request"),
+            Operation::VcpPrefetch { .. } => unreachable!("VCP prefetch has its own request"),
             Operation::Quit => "exiting",
         };
         let mut runtime_cfg = s.saved.clone();
-        if op == Operation::Dark {
+        if matches!(op, Operation::Dark) {
             let covered = overlay_rectangles(
                 &s.displays,
                 s.dark_selection.as_deref(),
@@ -6278,7 +7191,7 @@ unsafe fn request(op: Operation, manual: bool) {
             s.work.clone(),
             Work {
                 requested_at: Instant::now(),
-                op,
+                op: op.clone(),
                 cfg: runtime_cfg,
                 generation,
                 brightness: None,
@@ -6310,6 +7223,8 @@ unsafe fn request(op: Operation, manual: bool) {
         Operation::Profile => unreachable!("profile has its own request"),
         Operation::Idle(_) => unreachable!("idle brightness has its own request"),
         Operation::Property => unreachable!("display properties have their own request"),
+        Operation::ToggleHdr { .. } => unreachable!("HDR toggle has its own request"),
+        Operation::VcpPrefetch { .. } => unreachable!("VCP prefetch has its own request"),
         Operation::Quit => "正在恢复并退出…",
     });
     if tx.send(command).is_err() {
@@ -7142,6 +8057,10 @@ unsafe fn abort_twinkle_import(error: String, phase: &'static str) {
 }
 
 unsafe fn show_vcp_editor() {
+    show_vcp_editor_for(None);
+}
+
+unsafe fn show_vcp_editor_for(initial_device_id: Option<&str>) {
     let Some((panel, existing, displays, cfg, test, busy)) = state(|s| {
         (
             s.settings,
@@ -7155,6 +8074,12 @@ unsafe fn show_vcp_editor() {
         return;
     };
     if IsWindow(existing).as_bool() {
+        if let Some(target) = initial_device_id {
+            if !vcp_editor::select_display(existing, target) {
+                feedback("当前高级显示属性窗口正忙或尚未包含该显示器，请先关闭后再打开");
+                return;
+            }
+        }
         if !test {
             let _ = SetForegroundWindow(existing);
         }
@@ -7169,7 +8094,7 @@ unsafe fn show_vcp_editor() {
         cfg.interface_style,
         test,
     );
-    match vcp_editor::show(panel, &displays, &cfg, colors, test) {
+    match vcp_editor::show_for_display(panel, &displays, &cfg, colors, test, initial_device_id) {
         Ok(hwnd) => {
             state(|s| s.vcp_editor = hwnd);
             vcp_editor::load_or_refresh(hwnd);
@@ -7179,6 +8104,10 @@ unsafe fn show_vcp_editor() {
 }
 
 unsafe fn show_sdr_editor() {
+    show_sdr_editor_for(None);
+}
+
+unsafe fn show_sdr_editor_for(initial_device_id: Option<&str>) {
     let Some((panel, existing, displays, cfg, test, busy)) = state(|s| {
         (
             s.settings,
@@ -7192,6 +8121,12 @@ unsafe fn show_sdr_editor() {
         return;
     };
     if IsWindow(existing).as_bool() {
+        if let Some(target) = initial_device_id {
+            if !sdr_editor::select_display(existing, target) {
+                feedback("当前 SDR 白级窗口正忙或尚未包含该显示器，请先关闭后再打开");
+                return;
+            }
+        }
         if !test {
             let _ = SetForegroundWindow(existing);
         }
@@ -7206,7 +8141,7 @@ unsafe fn show_sdr_editor() {
         cfg.interface_style,
         test,
     );
-    match sdr_editor::show(panel, &displays, &cfg, colors, test) {
+    match sdr_editor::show_for_display(panel, &displays, &cfg, colors, test, initial_device_id) {
         Ok(hwnd) => {
             state(|s| s.sdr_editor = hwnd);
             sdr_editor::refresh(hwnd);
@@ -8034,8 +8969,8 @@ unsafe fn dispatch_display_hotkey(id: i32, event: u32) {
         Some(DisplayHotkeyAction::Vcp(binding)) => {
             let result = if binding.property == VcpProperty::SdrWhiteLevel {
                 submit_property(
-                    HWND::default(),
-                    VCP_HOTKEY_TICKET,
+                    PropertyOrigin::Background,
+                    next_background_property_ticket(),
                     binding.device_id,
                     PropertyAction::Sdr(match binding.adjustment {
                         VcpAdjustment::SetRaw(raw) => sdr_white::Action::SetNits(raw),
@@ -8044,8 +8979,8 @@ unsafe fn dispatch_display_hotkey(id: i32, event: u32) {
                 )
             } else {
                 submit_property(
-                    HWND::default(),
-                    VCP_HOTKEY_TICKET,
+                    PropertyOrigin::Background,
+                    next_background_property_ticket(),
                     binding.device_id,
                     PropertyAction::Vcp(vcp_worker::Action::Adjust {
                         property: binding.property,
@@ -8390,8 +9325,8 @@ unsafe fn complete_local_inventory(
             }
             LocalIntent::Vcp(command) => {
                 submit_property(
-                    HWND::default(),
-                    VCP_HOTKEY_TICKET,
+                    PropertyOrigin::Background,
+                    next_background_property_ticket(),
                     command.device_id,
                     PropertyAction::Vcp(vcp_worker::Action::Adjust {
                         property: command.property,
@@ -8854,45 +9789,22 @@ unsafe fn handle_udp_request(lparam: LPARAM) {
                 device_id,
                 property,
                 adjustment,
-            } => {
-                if state(|s| !s.ready || s.exiting || s.phase != "light").unwrap_or(true) {
-                    Err("当前状态不可执行 VCP 操作".into())
-                } else {
-                    let submitted = state(|s| {
-                        let req = PropertyRequest {
-                            ticket: VCP_HOTKEY_TICKET,
-                            device_id: device_id.clone(),
-                            action: PropertyAction::Vcp(vcp_worker::Action::Adjust {
-                                property,
-                                adjustment,
-                            }),
-                            binding: Arc::new(AtomicBool::new(true)),
-                        };
-                        let generation = s.generation.load(Ordering::Acquire);
-                        s.work
-                            .send(Work {
-                                requested_at: Instant::now(),
-                                op: Operation::Property,
-                                cfg: s.saved.clone(),
-                                generation,
-                                brightness: None,
-                                profile_executable: None,
-                                property: Some(req),
-                            })
-                            .is_ok()
-                    })
-                    .unwrap_or(false);
-                    if submitted {
-                        Ok(serde_json::json!({
-                            "queued": true,
-                            "device_id": device_id,
-                            "property": property.label()
-                        }))
-                    } else {
-                        Err("无法提交 VCP 请求".into())
-                    }
-                }
-            }
+            } => submit_property(
+                PropertyOrigin::Background,
+                next_background_property_ticket(),
+                device_id.clone(),
+                PropertyAction::Vcp(vcp_worker::Action::Adjust {
+                    property,
+                    adjustment,
+                }),
+            )
+            .map(|()| {
+                serde_json::json!({
+                    "queued": true,
+                    "device_id": device_id,
+                    "property": property.label()
+                })
+            }),
             UdpDispatch::CheckTime => {
                 let clock = local_minute();
                 let tick = GetTickCount64();
@@ -9110,6 +10022,10 @@ unsafe fn begin_exit() {
         if let Some(active) = &s.property_activity {
             active.binding.store(false, Ordering::Release);
         }
+        if let Some((_, _, _, binding)) = &s.vcp_prefetch_active {
+            binding.store(false, Ordering::Release);
+        }
+        s.vcp_prefetch_queue.clear();
         let generation = s.generation.fetch_add(1, Ordering::AcqRel) + 1;
         Some((
             s.work.clone(),
@@ -9360,43 +10276,87 @@ unsafe fn receive_reports() {
                         s.phase = "light";
                     }
                     Some((
-                        active.editor,
+                        active.origin,
                         active.device_id,
                         !active.binding.load(Ordering::Acquire),
                         active.is_write,
+                        active.is_vcp_recover,
                     ))
                 })
                 .flatten();
-                if let Some((editor, device_id, invalidated, is_write)) = finished {
+                if let Some((origin, device_id, invalidated, is_write, is_vcp_recover)) = finished {
                     let write_succeeded = is_write && update.succeeded();
                     if invalidated {
-                        if editor.0.is_null() || update.pending() {
-                            feedback(update.message());
+                        match origin {
+                            PropertyOrigin::TrayPopup(popup) => {
+                                let msg = update.message();
+                                if state(|s| s.tray_popup == popup).unwrap_or(false)
+                                    && IsWindow(popup).as_bool()
+                                    && tray_popup::active_detail_device(popup).is_some_and(
+                                        |active| {
+                                            vcp_cache_key(&active) == vcp_cache_key(&device_id)
+                                        },
+                                    )
+                                {
+                                    refresh_open_tray_detail(popup, None, Some(&msg));
+                                }
+                                feedback(msg);
+                            }
+                            PropertyOrigin::Background => feedback(update.message()),
+                            PropertyOrigin::Editor(_) if update.pending() => {
+                                feedback(update.message());
+                            }
+                            PropertyOrigin::Editor(_) => {}
                         }
                         request_display_snapshot();
                     } else {
                         match update {
                             PropertyUpdate::Vcp(update) => {
-                                if update.report.is_ok() {
-                                    state(|s| {
-                                        s.vcp_cache.insert(device_id.clone(), update.clone());
-                                    });
+                                state(|s| {
+                                    apply_vcp_cache_update(
+                                        &mut s.vcp_cache,
+                                        &device_id,
+                                        &update,
+                                        is_vcp_recover,
+                                    );
+                                });
+                                match origin {
+                                    PropertyOrigin::Editor(editor)
+                                        if state(|s| s.vcp_editor == editor).unwrap_or(false)
+                                            && IsWindow(editor).as_bool() =>
+                                    {
+                                        vcp_editor::complete(editor, ticket, update);
+                                    }
+                                    PropertyOrigin::TrayPopup(popup)
+                                        if state(|s| s.tray_popup == popup).unwrap_or(false)
+                                            && IsWindow(popup).as_bool() =>
+                                    {
+                                        if tray_popup::active_detail_device(popup).is_some_and(
+                                            |active| {
+                                                vcp_cache_key(&active) == vcp_cache_key(&device_id)
+                                            },
+                                        ) {
+                                            refresh_open_tray_detail(
+                                                popup,
+                                                Some(&update),
+                                                Some(&update.message),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        feedback(update.message);
+                                    }
                                 }
-                                if state(|s| s.vcp_editor == editor).unwrap_or(false)
-                                    && IsWindow(editor).as_bool()
+                            }
+                            PropertyUpdate::Sdr(update) => match origin {
+                                PropertyOrigin::Editor(editor)
+                                    if state(|s| s.sdr_editor == editor).unwrap_or(false)
+                                        && IsWindow(editor).as_bool() =>
                                 {
-                                    vcp_editor::complete(editor, ticket, update);
-                                } else {
-                                    feedback(update.message);
+                                    sdr_editor::complete(editor, ticket, update);
                                 }
-                            }
-                            PropertyUpdate::Sdr(update)
-                                if state(|s| s.sdr_editor == editor).unwrap_or(false)
-                                    && IsWindow(editor).as_bool() =>
-                            {
-                                sdr_editor::complete(editor, ticket, update);
-                            }
-                            update => feedback(update.message()),
+                                _ => feedback(update.message),
+                            },
                         }
                         if write_succeeded {
                             request_display_snapshot();
@@ -9404,6 +10364,8 @@ unsafe fn receive_reports() {
                     }
                     refresh(false);
                     flush_pending_brightness();
+                    flush_pending_snapshot_refresh();
+                    pump_vcp_prefetch();
                 }
             }
             Report::Presentation {
@@ -9508,7 +10470,9 @@ unsafe fn receive_reports() {
                     refresh(false);
                     flush_pending_brightness();
                     if state(|s| {
-                        IsWindow(s.tray_popup).as_bool() || IsWindowVisible(s.settings).as_bool()
+                        s.snapshot_refresh_pending
+                            || IsWindow(s.tray_popup).as_bool()
+                            || IsWindowVisible(s.settings).as_bool()
                     })
                     .unwrap_or(false)
                     {
@@ -9675,6 +10639,13 @@ unsafe fn receive_reports() {
                         }
                     }
                 }
+                if let Some(owner) = state(|s| {
+                    (!s.exiting && !s.saving && s.physical_request.is_some()).then_some(s.owner)
+                })
+                .flatten()
+                {
+                    physical_timer(owner);
+                }
                 flush_pending_brightness();
             }
             Report::ImportLoaded { editor, result } => {
@@ -9819,6 +10790,7 @@ unsafe fn receive_reports() {
                 display_revision,
                 generation,
                 result,
+                hdr_states,
             } => {
                 let current = state(|s| {
                     let ticket = (display_revision, generation);
@@ -9826,22 +10798,41 @@ unsafe fn receive_reports() {
                         return false;
                     }
                     s.brightness_snapshot_pending = None;
-                    display_revision == s.display_revision
+                    let valid = display_revision == s.display_revision
                         && generation == s.generation.load(Ordering::Acquire)
-                        && s.can_read_brightness_snapshot()
+                        && s.can_read_brightness_snapshot();
+                    if valid {
+                        s.snapshot_refresh_pending = false;
+                    }
+                    valid
                 })
                 .unwrap_or(false);
                 if !current {
-                    if state(|s| s.tray_open_pending).unwrap_or(false) {
+                    if state(|s| s.tray_open_pending || s.snapshot_refresh_pending).unwrap_or(false)
+                    {
                         request_display_snapshot();
                     }
                     continue;
                 }
-                let (panel, cfg) = state(|s| (s.settings, s.saved.clone())).unwrap_or_default();
+                let (panel, cfg, popup, hdr_pending, test_mode) = state(|s| {
+                    s.hdr_states = hdr_states.clone();
+                    (
+                        s.settings,
+                        s.saved.clone(),
+                        s.tray_popup,
+                        s.hdr_pending,
+                        s.opts.test,
+                    )
+                })
+                .unwrap_or_default();
+                let (hdr_supported, hdr_enabled) = hdr_summary(&hdr_states);
+                if IsWindow(popup).as_bool() {
+                    tray_popup::set_hdr_state(popup, hdr_supported, hdr_enabled, hdr_pending, None);
+                }
                 match result {
                     Ok(mut snapshot) => {
                         apply_display_preferences(&mut snapshot.inventory, &cfg);
-                        let mut contents = tray_contents(&snapshot, &cfg);
+                        let mut contents = tray_contents(&snapshot, &cfg, &hdr_states, test_mode);
                         let preserve_previous = if snapshot.inventory.warnings.is_empty() {
                             false
                         } else {
@@ -9868,6 +10859,7 @@ unsafe fn receive_reports() {
                                 s.brightness_targets = targets;
                             }
                             s.tray_contents = Some(contents.clone());
+                            enqueue_vcp_prefetch(s, &snapshot);
                         });
                         let readings = display_readings(&snapshot, &cfg);
                         let message = snapshot
@@ -9877,6 +10869,10 @@ unsafe fn receive_reports() {
                             .map_or("已读取当前亮度", String::as_str);
                         p::set_display_readings(panel, readings, message, true);
                         finish_tray_snapshot(contents);
+                        if IsWindow(popup).as_bool() {
+                            refresh_open_tray_detail(popup, None, None);
+                        }
+                        pump_vcp_prefetch();
                     }
                     Err(error) => {
                         let (popup, cached) = state(|s| (s.tray_popup, s.tray_contents.is_some()))
@@ -9910,6 +10906,139 @@ unsafe fn receive_reports() {
                     }
                 }
             }
+            Report::HdrToggled {
+                target_ids: _,
+                enable,
+                result,
+            } => {
+                let popup = state(|s| {
+                    s.hdr_pending = false;
+                    s.tray_popup
+                })
+                .unwrap_or_default();
+                match result {
+                    Ok(report) => {
+                        let (supported, enabled) = hdr_summary(&report.states);
+                        let now = GetTickCount64();
+                        state(|s| {
+                            if report.changed > 0 {
+                                s.hdr_toggle_until_tick = s
+                                    .hdr_toggle_until_tick
+                                    .max(now.saturating_add(HDR_TOGGLE_SETTLE_MS));
+                            }
+                            s.hdr_states = report.states.clone();
+                            if let Some(contents) = &mut s.tray_contents {
+                                for display in &mut contents.displays {
+                                    if let Some(h) = s.hdr_states.iter().find(|h| {
+                                        sog::native::same_hdr_display(&display.id, &h.display_id)
+                                    }) {
+                                        display.hdr_supported = h.supported;
+                                        display.hdr_enabled = h.supported && h.enabled;
+                                    }
+                                }
+                            }
+                        });
+                        let message = if let Some((_, err)) = report.failed.first() {
+                            if report.changed > 0 {
+                                format!("HDR 切换部分失败：{err}")
+                            } else {
+                                format!("HDR 切换失败：{err}")
+                            }
+                        } else if report.matched == 0 {
+                            t(
+                                "未找到可切换 HDR 的显示器",
+                                "No matching display found for HDR toggle",
+                            )
+                            .into()
+                        } else if report.changed > 0 {
+                            if enable {
+                                t("已开启 HDR", "HDR enabled").into()
+                            } else {
+                                t("已关闭 HDR", "HDR disabled").into()
+                            }
+                        } else if report.already_matched > 0 {
+                            if enable {
+                                t("HDR 已处于开启状态", "HDR is already enabled").into()
+                            } else {
+                                t("HDR 已处于关闭状态", "HDR is already disabled").into()
+                            }
+                        } else if report.skipped_unsupported > 0 {
+                            t(
+                                "当前显示器不支持 HDR",
+                                "HDR is not supported on this display",
+                            )
+                            .into()
+                        } else {
+                            t("未执行 HDR 切换", "No HDR change applied").into()
+                        };
+                        if IsWindow(popup).as_bool() {
+                            tray_popup::set_hdr_state(
+                                popup,
+                                supported,
+                                enabled,
+                                false,
+                                Some(&message),
+                            );
+                            refresh_open_tray_detail(popup, None, Some(&message));
+                        }
+                        feedback(message);
+                        request_display_snapshot();
+                    }
+                    Err(error) => {
+                        let (supported, enabled) =
+                            state(|s| hdr_summary(&s.hdr_states)).unwrap_or((false, false));
+                        if IsWindow(popup).as_bool() {
+                            tray_popup::set_hdr_state(
+                                popup,
+                                supported,
+                                enabled,
+                                false,
+                                Some(&error),
+                            );
+                            refresh_open_tray_detail(popup, None, Some(&error));
+                        }
+                        feedback(error);
+                    }
+                }
+                pump_vcp_prefetch();
+            }
+            Report::VcpPrefetched {
+                ticket,
+                display_revision,
+                device_id,
+                binding,
+                update,
+            } => {
+                let (popup, accepted, is_ok) = state(|s| {
+                    let matches_active = matches!(
+                        s.vcp_prefetch_active,
+                        Some((active_ticket, ..)) if active_ticket == ticket
+                    );
+                    if matches_active {
+                        s.vcp_prefetch_active = None;
+                    }
+                    let accepted = matches_active
+                        && !s.exiting
+                        && s.display_revision == display_revision
+                        && binding.load(Ordering::Acquire);
+                    let is_ok = update.report.is_ok();
+                    if accepted {
+                        apply_vcp_cache_update(&mut s.vcp_cache, &device_id, &update, false);
+                    }
+                    (s.tray_popup, accepted, is_ok)
+                })
+                .unwrap_or_default();
+                if accepted
+                    && IsWindow(popup).as_bool()
+                    && tray_popup::active_detail_device(popup)
+                        .is_some_and(|active| vcp_cache_key(&active) == vcp_cache_key(&device_id))
+                {
+                    let status_override =
+                        (!is_ok && !update.message.is_empty()).then_some(update.message.as_str());
+                    refresh_open_tray_detail(popup, Some(&update), status_override);
+                }
+                pump_vcp_prefetch();
+            }
             Report::LocalInventory {
                 request,
                 generation,
@@ -9928,6 +11057,7 @@ unsafe fn receive_reports() {
                     continue;
                 }
                 let mut retry_simulated_recovery = false;
+                let windows_sleep = matches!(result, Ok(Some(PhysicalDispatch::Windows)));
                 match result {
                     Err(error) => {
                         feedback(format!("物理电源操作未完成：{error}"));
@@ -9998,6 +11128,9 @@ unsafe fn receive_reports() {
                 } else {
                     refresh(false);
                     flush_pending_brightness();
+                    if !windows_sleep {
+                        request_display_snapshot();
+                    }
                 }
             }
             Report::Profile {
@@ -10081,6 +11214,7 @@ unsafe fn receive_reports() {
                 }
                 refresh(false);
                 flush_pending_brightness();
+                flush_pending_snapshot_refresh();
             }
             Report::Brightness { generation, result } => {
                 if !state(|s| s.generation.load(Ordering::Acquire) == generation).unwrap_or(false) {
@@ -10195,6 +11329,8 @@ unsafe fn receive_reports() {
                 }
                 refresh(false);
                 flush_pending_brightness();
+                flush_pending_snapshot_refresh();
+                pump_vcp_prefetch();
             }
             Report::Hardware {
                 op,
@@ -10205,7 +11341,7 @@ unsafe fn receive_reports() {
                 if !state(|s| s.generation.load(Ordering::Acquire) == generation).unwrap_or(false) {
                     continue;
                 }
-                if op == Operation::Quit
+                if matches!(op, Operation::Quit)
                     && (pending || result.is_err())
                     && state(|s| s.pending_import.is_some()).unwrap_or(false)
                 {
@@ -10214,7 +11350,7 @@ unsafe fn receive_reports() {
                     abort_twinkle_import(format!("导入未写入：{reason}"), phase);
                     continue;
                 }
-                if op == Operation::Quit && !pending {
+                if matches!(op, Operation::Quit) && !pending {
                     let _ = overlay(false, false);
                     let exiting = state(|s| {
                         s.hardware_done = true;
@@ -10250,7 +11386,7 @@ unsafe fn receive_reports() {
                     finish_exit();
                     continue;
                 }
-                if op == Operation::Quit {
+                if matches!(op, Operation::Quit) {
                     let ending_session = state(|s| {
                         if s.ending_session {
                             s.hardware_done = true;
@@ -10276,7 +11412,7 @@ unsafe fn receive_reports() {
                         if s.saved.hdr_off || s.dark_hdr_off || hdr_changed {
                             s.hdr_toggle_until_tick = s.hdr_toggle_until_tick.max(until);
                         }
-                        if op == Operation::Light && !pending {
+                        if matches!(op, Operation::Light) && !pending {
                             s.dark_hdr_off = false;
                         }
                     });
@@ -10294,7 +11430,7 @@ unsafe fn receive_reports() {
                         if out.superseded {
                             continue;
                         }
-                        if op == Operation::Dark {
+                        if matches!(op, Operation::Dark) {
                             state(|s| s.phase = "dark");
                         } else {
                             state(|s| {
@@ -10302,7 +11438,7 @@ unsafe fn receive_reports() {
                                 s.desired = false;
                             });
                         }
-                        let message = if op == Operation::Measure {
+                        let message = if matches!(op, Operation::Measure) {
                             if out.channels > 0
                                 && !pending
                                 && out
@@ -10329,7 +11465,7 @@ unsafe fn receive_reports() {
                             } else {
                                 "检测未全部完成或没有可用调光通道；未修改延迟".into()
                             }
-                        } else if op == Operation::Dark {
+                        } else if matches!(op, Operation::Dark) {
                             format!("模拟熄屏中 · {} 个硬件通道", out.channels)
                         } else if pending {
                             "部分设备尚未恢复；恢复记录已保留，可再次亮屏或退出重试".into()
@@ -10346,8 +11482,12 @@ unsafe fn receive_reports() {
                 let (owner, dark) = state(|s| (s.owner, s.desired)).unwrap();
                 tray(NIM_MODIFY, owner, dark);
                 refresh(false);
-                if op == Operation::Light && !pending {
+                if matches!(op, Operation::Light) && !pending {
                     flush_pending_brightness();
+                    request_display_snapshot();
+                    pump_vcp_prefetch();
+                } else {
+                    flush_pending_snapshot_refresh();
                 }
             }
         }
@@ -10867,6 +12007,10 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                     show_settings();
                     show_sdr_editor();
                 }
+                tray_popup::HDR_TOGGLE => {
+                    let enable = !state(|s| hdr_summary(&s.hdr_states).1).unwrap_or(false);
+                    request_hdr_toggle(None, enable);
+                }
                 tray_popup::GAMMA_TOGGLE => {
                     let toggled = state(|s| {
                         s.draft.gamma_dim.enabled = !s.draft.gamma_dim.enabled;
@@ -10901,6 +12045,9 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
             state(|s| {
                 if let Some(active) = &s.property_activity {
                     active.binding.store(false, Ordering::Release);
+                }
+                if let Some((_, _, _, binding)) = &s.vcp_prefetch_active {
+                    binding.store(false, Ordering::Release);
                 }
             });
             let _ = PostMessageW(h, WM_MONITOR_TOPOLOGY, WPARAM(0), LPARAM(0));
@@ -11016,20 +12163,44 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                 close_display_ids();
             }
             match wparam.0 as u32 {
-                PBT_APMSUSPEND => state(|s| {
-                    s.system_suspended = true;
-                    pause_automation(s);
-                }),
-                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => state(|s| {
-                    s.system_suspended = false;
-                    s.automation_resume_at = s.automation_resume_at.max(GetTickCount64() + 1500);
-                    s.profile_reconcile = true;
-                    if s.saved.restore_brightness_on_resume {
-                        s.brightness_reapply = Some(BrightnessReapply::DisplayEvent);
+                PBT_APMSUSPEND => {
+                    state(|s| {
+                        s.system_suspended = true;
+                        pause_automation(s);
+                    });
+                }
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    state(|s| {
+                        s.system_suspended = false;
+                        s.automation_resume_at =
+                            s.automation_resume_at.max(GetTickCount64() + 1500);
+                        s.profile_reconcile = true;
+                        if s.saved.restore_brightness_on_resume {
+                            s.brightness_reapply = Some(BrightnessReapply::DisplayEvent);
+                        }
+                    });
+                    schedule_wake_snapshot_refresh();
+                }
+                PBT_POWERSETTINGCHANGE if l.0 != 0 => {
+                    let setting = &*(l.0 as *const POWERBROADCAST_SETTING);
+                    if setting.PowerSetting == GUID_SESSION_DISPLAY_STATUS
+                        && setting.DataLength >= size_of::<u32>() as u32
+                    {
+                        let status = u32::from_ne_bytes(std::ptr::read_unaligned(
+                            setting.Data.as_ptr() as *const [u8; 4],
+                        ));
+                        let should_refresh = state(|s| {
+                            let prev = s.display_power_status.replace(status);
+                            should_refresh_on_display_power_status(prev, status)
+                        })
+                        .unwrap_or(false);
+                        if should_refresh {
+                            schedule_wake_snapshot_refresh();
+                        }
                     }
-                }),
-                _ => None,
-            };
+                }
+                _ => {}
+            }
             LRESULT(1)
         }
         WM_PANEL => {
@@ -11784,6 +12955,8 @@ pub fn run() -> Result<(), String> {
                 tray_contents: None,
                 system_theme_pending: None,
                 brightness_snapshot_pending: None,
+                snapshot_refresh_pending: false,
+                display_power_status: None,
                 brightness_targets: Vec::new(),
                 local_command: None,
                 local_request: 0,
@@ -11800,8 +12973,12 @@ pub fn run() -> Result<(), String> {
                 pending_import: None,
                 vcp_editor: HWND::default(),
                 vcp_cache: BTreeMap::new(),
+                vcp_prefetch_queue: VecDeque::new(),
+                vcp_prefetch_active: None,
                 sdr_editor: HWND::default(),
                 property_activity: None,
+                hdr_states: Vec::new(),
+                hdr_pending: false,
                 vcp_hotkey_editor: HWND::default(),
                 display_action_hotkey_registrations,
                 display_action_hotkey_save: None,
@@ -11911,7 +13088,8 @@ pub fn run() -> Result<(), String> {
                         Native::restricted_to(vec![id.clone()])
                             .expect("validated device restriction")
                     })
-                    .unwrap_or_else(|| Native::new(false));
+                    .unwrap_or_else(|| Native::new(false))
+                    .with_generation(Arc::clone(&worker_gen));
                 worker(
                     native,
                     work_rx,
@@ -11936,6 +13114,16 @@ pub fn run() -> Result<(), String> {
         }
         let session_notifications =
             !opts.test && WTSRegisterSessionNotification(owner, NOTIFY_FOR_THIS_SESSION).is_ok();
+        let display_power_notify = (!opts.test)
+            .then(|| {
+                RegisterPowerSettingNotification(
+                    HANDLE(owner.0),
+                    &GUID_SESSION_DISPLAY_STATUS,
+                    REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_WINDOW_HANDLE.0),
+                )
+                .ok()
+            })
+            .flatten();
         if opts.selftest {
             SetTimer(owner, TIMER_SELFTEST, 300, None);
         }
@@ -12121,6 +13309,9 @@ pub fn run() -> Result<(), String> {
         crate::d2d::shutdown();
         crate::antialias::shutdown();
         drop(notification);
+        if let Some(handle) = display_power_notify {
+            let _ = UnregisterPowerSettingNotification(handle);
+        }
         if session_notifications {
             let _ = WTSUnRegisterSessionNotification(owner);
         }
@@ -12665,14 +13856,23 @@ mod profile_tests {
             unavailable: BTreeSet::new(),
         };
 
+        let hdr_states = vec![sog::native::HdrDisplayState {
+            display_id: PATH.into(),
+            name: "LG OLED".into(),
+            supported: true,
+            enabled: true,
+        }];
         let zh_cfg = Config {
             language: Language::ZhCn,
             ..Config::default()
         };
         let zh_readings = display_readings(&snapshot, &zh_cfg);
         assert_eq!(zh_readings[0].detail, "HDR · SDR 白级 · 240 nit");
-        let zh_tray = tray_contents(&snapshot, &zh_cfg);
+        let zh_tray = tray_contents(&snapshot, &zh_cfg, &hdr_states, false);
         assert_eq!(zh_tray.displays[0].channel, "HDR · SDR 白级");
+        assert!(zh_tray.displays[0].can_vcp);
+        assert!(zh_tray.displays[0].hdr_supported);
+        assert!(zh_tray.displays[0].hdr_enabled);
 
         let en_cfg = Config {
             language: Language::EnUs,
@@ -12680,16 +13880,340 @@ mod profile_tests {
         };
         let en_readings = display_readings(&snapshot, &en_cfg);
         assert_eq!(en_readings[0].detail, "HDR · SDR White · 240 nit");
-        let en_tray = tray_contents(&snapshot, &en_cfg);
+        let en_tray = tray_contents(&snapshot, &en_cfg, &hdr_states, false);
         assert_eq!(en_tray.displays[0].channel, "HDR · SDR White");
+        assert!(en_tray.displays[0].can_vcp);
+        assert!(en_tray.displays[0].hdr_supported);
+        assert!(en_tray.displays[0].hdr_enabled);
     }
 
     #[test]
-    fn own_hdr_toggle_window_shields_active_transitions_and_settle_period() {
-        assert!(is_own_hdr_toggle("darkening", true, 0, 5000));
-        assert!(is_own_hdr_toggle("restoring", true, 0, 5000));
-        assert!(is_own_hdr_toggle("dark", true, 9000, 5000));
-        assert!(!is_own_hdr_toggle("dark", true, 4000, 5000));
-        assert!(!is_own_hdr_toggle("darkening", false, 0, 5000));
+    fn vcp_cache_key_normalizes_ddc_hdr_and_raw_device_ids_consistently() {
+        const RAW: &str =
+            r"\\?\DISPLAY#DELA001#5&1234ABCD&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let expected = RAW.to_ascii_lowercase();
+        assert_eq!(vcp_cache_key(RAW), expected);
+        assert_eq!(vcp_cache_key(&format!("ddc:{RAW}")), expected);
+        assert_eq!(vcp_cache_key(&format!("DDC:{RAW}")), expected);
+        assert_eq!(vcp_cache_key(&format!("hdr:{RAW}")), expected);
+        assert_eq!(vcp_cache_key("ddc:sim-external"), "sim-external");
+        assert_eq!(vcp_cache_key("SIM-EXTERNAL"), "sim-external");
+    }
+
+    #[test]
+    fn build_monitor_detail_state_maps_vcp_report_and_hdr_state() {
+        use sog::vcp::{VcpReadback, VcpReport};
+
+        let advertised = parse_capabilities("(vcp(12 60(11 12 0F) 62))").unwrap();
+        let report = VcpReport {
+            advertised,
+            readbacks: vec![
+                VcpReadback {
+                    code: 0x12,
+                    value: Ok(VcpReading {
+                        current: 58,
+                        maximum: Some(100),
+                    }),
+                },
+                VcpReadback {
+                    code: 0x62,
+                    value: Ok(VcpReading {
+                        current: 35,
+                        maximum: Some(100),
+                    }),
+                },
+                VcpReadback {
+                    code: 0x60,
+                    value: Ok(VcpReading {
+                        current: 0x11,
+                        maximum: None,
+                    }),
+                },
+            ],
+        };
+        let update = vcp_editor::Update {
+            report: Ok(report),
+            writable: vec![0x12, 0x60, 0x62],
+            pending: vec![],
+            message: "能力与当前值已刷新".into(),
+        };
+        let hdr = sog::native::HdrDisplayState {
+            display_id: "sim-external".into(),
+            name: "Simulated External".into(),
+            supported: true,
+            enabled: true,
+        };
+        let detail = build_monitor_detail_state(
+            "ddc:sim-external",
+            "Simulated External".into(),
+            "DDC/CI".into(),
+            true,
+            Some(&hdr),
+            false,
+            Some(&update),
+            false,
+            false,
+            None,
+        );
+        assert_eq!(detail.device_id, "ddc:sim-external");
+        assert!(detail.can_vcp);
+        assert!(detail.hdr_supported);
+        assert!(detail.hdr_enabled);
+        assert!(!detail.pending_recovery);
+        assert_eq!(
+            detail.contrast,
+            Some(tray_popup::VcpSliderState {
+                code: 0x12,
+                current: 58,
+                maximum: 100,
+                writable: true,
+            })
+        );
+        assert_eq!(
+            detail.volume,
+            Some(tray_popup::VcpSliderState {
+                code: 0x62,
+                current: 35,
+                maximum: 100,
+                writable: true,
+            })
+        );
+        assert_eq!(
+            detail.input_source,
+            Some(tray_popup::InputSourceState {
+                current: Some(0x11),
+                options: vec![
+                    (0x11, "HDMI 1".into()),
+                    (0x12, "HDMI 2".into()),
+                    (0x0F, "DP 1".into()),
+                ],
+                writable: true,
+            })
+        );
+        assert_eq!(detail.status, "能力与当前值已刷新");
+    }
+
+    #[test]
+    fn own_hdr_toggle_window_shields_active_transitions_pending_and_settle_period() {
+        assert!(is_own_hdr_toggle("darkening", true, false, 0, 5000));
+        assert!(is_own_hdr_toggle("restoring", true, false, 0, 5000));
+        assert!(is_own_hdr_toggle("light", false, true, 0, 5000));
+        assert!(is_own_hdr_toggle("dark", true, false, 9000, 5000));
+        assert!(!is_own_hdr_toggle("dark", true, false, 4000, 5000));
+        assert!(!is_own_hdr_toggle("darkening", false, false, 0, 5000));
+    }
+
+    #[test]
+    fn vcp_candidate_accepts_sim_external_only_in_test_mode() {
+        assert!(is_vcp_candidate_id("sim-external", true));
+        assert!(is_vcp_candidate_id("ddc:sim-external", true));
+        assert!(!is_vcp_candidate_id("sim-external", false));
+        assert!(!is_vcp_candidate_id("ddc:sim-external", false));
+        const PATH: &str =
+            r"\\?\DISPLAY#OLED01#5&hdr&0&UID100#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert!(is_vcp_candidate_id(&format!("ddc:{PATH}"), false));
+        assert!(!is_vcp_candidate_id(PATH, false));
+    }
+
+    #[test]
+    fn apply_vcp_cache_update_evicts_errors_and_synchronizes_pending_recovery() {
+        use sog::vcp::VcpReport;
+
+        let ok_update = |writable: Vec<u8>, pending: Vec<u8>| vcp_editor::Update {
+            report: Ok(VcpReport {
+                advertised: parse_capabilities("(vcp(12 62))").unwrap(),
+                readbacks: Vec::new(),
+            }),
+            writable,
+            pending,
+            message: String::new(),
+        };
+        let err_update = |pending: Vec<u8>| vcp_editor::Update {
+            report: Err("read failed".into()),
+            writable: Vec::new(),
+            pending,
+            message: "read failed".into(),
+        };
+
+        let mut cache = BTreeMap::new();
+        apply_vcp_cache_update(
+            &mut cache,
+            "ddc:sim-a",
+            &ok_update(vec![0x12], vec![]),
+            false,
+        );
+        apply_vcp_cache_update(
+            &mut cache,
+            "ddc:sim-b",
+            &ok_update(vec![0x12], vec![]),
+            false,
+        );
+        assert_eq!(cache.len(), 2);
+
+        // Error without pending removes only the failed display's stale cache.
+        apply_vcp_cache_update(&mut cache, "ddc:sim-a", &err_update(vec![]), false);
+        assert!(!cache.contains_key("sim-a"));
+        assert!(cache.contains_key("sim-b"));
+
+        // Pending recovery clears all other cached writable entries and stores the pending entry.
+        apply_vcp_cache_update(&mut cache, "ddc:sim-a", &err_update(vec![0x60]), false);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("sim-a").unwrap().pending, vec![0x60]);
+        assert!(!cache.contains_key("sim-b"));
+
+        // Completing recovery clears stale pending/non-writable entries and caches the fresh ok state.
+        cache.insert("sim-other".into(), ok_update(vec![], vec![]));
+        apply_vcp_cache_update(
+            &mut cache,
+            "ddc:sim-a",
+            &ok_update(vec![0x12], vec![]),
+            true,
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("sim-a").unwrap().writable, vec![0x12]);
+        assert!(!cache.contains_key("sim-other"));
+    }
+
+    #[test]
+    fn screen_off_guides_persist_independently_and_keep_draft_dirty_for_save() {
+        let mut saved = Config::default();
+        let mut draft = saved.clone();
+
+        assert!(saved.hotkey_double_click);
+        assert!(saved.physical_double_click);
+        assert!(guide_needed(
+            &draft,
+            &saved,
+            guide_dialog::GuideKind::Simulated
+        ));
+        assert!(guide_needed(
+            &draft,
+            &saved,
+            guide_dialog::GuideKind::Physical
+        ));
+
+        assert!(mark_guide_seen(
+            &mut draft,
+            &saved,
+            guide_dialog::GuideKind::Simulated
+        ));
+        assert_ne!(draft, saved);
+        assert!(!saved.simulated_off_guide_seen);
+        assert!(draft.simulated_off_guide_seen);
+        assert!(!draft.physical_off_guide_seen);
+        assert!(!guide_needed(
+            &draft,
+            &saved,
+            guide_dialog::GuideKind::Simulated
+        ));
+        assert!(guide_needed(
+            &draft,
+            &saved,
+            guide_dialog::GuideKind::Physical
+        ));
+
+        let restored = Config::decode(&serde_json::to_string(&draft).unwrap()).unwrap();
+        assert!(restored.simulated_off_guide_seen);
+        assert!(!restored.physical_off_guide_seen);
+        saved = restored;
+        assert!(!mark_guide_seen(
+            &mut draft,
+            &saved,
+            guide_dialog::GuideKind::Simulated
+        ));
+
+        assert!(mark_guide_seen(
+            &mut draft,
+            &saved,
+            guide_dialog::GuideKind::Physical
+        ));
+        assert_ne!(draft, saved);
+        assert!(!saved.physical_off_guide_seen);
+        assert!(!guide_needed(
+            &draft,
+            &saved,
+            guide_dialog::GuideKind::Physical
+        ));
+
+        let restored_both = Config::decode(&serde_json::to_string(&draft).unwrap()).unwrap();
+        assert!(restored_both.simulated_off_guide_seen);
+        assert!(restored_both.physical_off_guide_seen);
+        assert!(!guide_needed(
+            &restored_both,
+            &restored_both,
+            guide_dialog::GuideKind::Simulated
+        ));
+        assert!(!guide_needed(
+            &restored_both,
+            &restored_both,
+            guide_dialog::GuideKind::Physical
+        ));
+    }
+
+    #[test]
+    fn tray_contents_when_busy_preserves_cached_displays_outside_dark_phase() {
+        let cached = tray_popup::Contents {
+            displays: vec![
+                tray_popup::Display {
+                    id: r"wmi:DISPLAY\LEN40A9\4&1234&0&UID256_0".into(),
+                    name: "内置屏".into(),
+                    channel: "WMI".into(),
+                    percent: 65,
+                    can_vcp: false,
+                    hdr_supported: false,
+                    hdr_enabled: false,
+                },
+                tray_popup::Display {
+                    id: r"ddc:DISPLAY\DELA001\5&1234&0&UID4352".into(),
+                    name: "Dell U2723QE".into(),
+                    channel: "DDC/CI".into(),
+                    percent: 80,
+                    can_vcp: true,
+                    hdr_supported: true,
+                    hdr_enabled: false,
+                },
+            ],
+            message: "已读取当前亮度".into(),
+        };
+
+        let brightness = tray_contents_when_busy("brightness", Some(&cached));
+        assert_eq!(brightness.displays.len(), 2);
+        assert_eq!(brightness.displays[0].id, cached.displays[0].id);
+        assert_eq!(brightness.displays[1].percent, 80);
+        assert_eq!(brightness.message, "正在同步亮度…");
+
+        let transition = tray_contents_when_busy("brightness_transition", Some(&cached));
+        assert_eq!(transition.displays.len(), 2);
+        assert_eq!(transition.message, "正在同步亮度…");
+
+        let recovery = tray_contents_when_busy("recovery_failed", Some(&cached));
+        assert_eq!(recovery.displays.len(), 2);
+        assert_eq!(recovery.message, "上次恢复未完成，点击「模拟熄屏」重试恢复");
+
+        let restoring = tray_contents_when_busy("restoring", Some(&cached));
+        assert_eq!(restoring.displays.len(), 2);
+        assert_eq!(restoring.message, "屏幕正在切换，恢复后可重新打开亮度面板");
+
+        let dark = tray_contents_when_busy("dark", Some(&cached));
+        assert!(dark.displays.is_empty());
+        assert_eq!(dark.message, "模拟熄屏中，恢复后可调节亮度");
+
+        let empty_restoring = tray_contents_when_busy("restoring", None);
+        assert!(empty_restoring.displays.is_empty());
+        assert_eq!(
+            empty_restoring.message,
+            "屏幕正在切换，恢复后可重新打开亮度面板"
+        );
+    }
+
+    #[test]
+    fn display_power_status_refreshes_only_when_waking_to_on() {
+        assert!(!should_refresh_on_display_power_status(None, 1));
+        assert!(!should_refresh_on_display_power_status(None, 0));
+        assert!(!should_refresh_on_display_power_status(Some(1), 1));
+        assert!(!should_refresh_on_display_power_status(Some(1), 0));
+        assert!(!should_refresh_on_display_power_status(Some(0), 2));
+        assert!(should_refresh_on_display_power_status(Some(0), 1));
+        assert!(should_refresh_on_display_power_status(Some(2), 1));
     }
 }

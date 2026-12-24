@@ -521,7 +521,7 @@ impl DiagnosticsReport {
                 out,
                 "  {}: {bright_desc}{}",
                 tr(locale, "亮度", "Brightness"),
-                if display.sdr_as_main_slider {
+                if display.hdr_active && display.sdr_as_main_slider {
                     tr(locale, " [SDR 主滑块]", " [SDR main slider]")
                 } else {
                     ""
@@ -660,6 +660,33 @@ mod tests {
         assert!(journals
             .iter()
             .any(|entry| entry.file == "recovery.json" && !entry.present && entry.bytes == 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_text_only_shows_sdr_main_slider_tag_when_hdr_is_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "sog-diag-sdr-tag-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::default();
+        let mut report = simulated_sample(&cfg, &dir);
+        for display in &mut report.displays {
+            display.sdr_as_main_slider = true;
+            display.hdr_active = false;
+        }
+        let zh_inactive = report.format_text(Locale::Zh);
+        let en_inactive = report.format_text(Locale::En);
+        assert!(!zh_inactive.contains("[SDR 主滑块]"));
+        assert!(!en_inactive.contains("[SDR main slider]"));
+
+        report.displays[2].hdr_active = true;
+        let zh_active = report.format_text(Locale::Zh);
+        let en_active = report.format_text(Locale::En);
+        assert_eq!(zh_active.matches("[SDR 主滑块]").count(), 1);
+        assert_eq!(en_active.matches("[SDR main slider]").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

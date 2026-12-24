@@ -90,7 +90,8 @@ impl Worker {
         device_id: &str,
         request: &Request,
     ) -> Result<vcp_editor::Update, String> {
-        if !device_id.strip_prefix("ddc:").is_some_and(valid_display_id) {
+        let allowed_sim = self.test && device_id.eq_ignore_ascii_case("ddc:sim-external");
+        if !allowed_sim && !device_id.strip_prefix("ddc:").is_some_and(valid_display_id) {
             return Err("VCP 请求必须指定完整外接显示器身份".into());
         }
         if !request.binding.load(Ordering::Acquire) {
@@ -991,6 +992,45 @@ mod tests {
         assert_eq!(restored.current, ORIGINAL);
         assert!(update.pending.is_empty());
         assert_eq!(load_pending(&dir).unwrap(), None);
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sim_external_device_is_accepted_only_in_test_mode() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".local")
+            .join(format!(
+                "vcp-worker-sim-gate-{}-{timestamp}",
+                std::process::id()
+            ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut test_worker = Worker::new(dir.clone(), true, None);
+        let ok = test_worker.handle(&Request {
+            device_id: "ddc:sim-external".into(),
+            request: Action::Editor(vcp_editor::Request::Refresh),
+            binding: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(ok.report.is_ok(), "test mode should allow ddc:sim-external");
+        assert!(ok.writable.contains(&0x12));
+        assert!(ok.writable.contains(&0x60));
+        assert!(ok.writable.contains(&0x62));
+
+        let mut real_worker = Worker::new(dir.clone(), false, None);
+        let rejected = real_worker.handle(&Request {
+            device_id: "ddc:sim-external".into(),
+            request: Action::Editor(vcp_editor::Request::Refresh),
+            binding: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(
+            rejected.report.is_err(),
+            "non-test mode must reject ddc:sim-external"
+        );
         fs::remove_dir(dir).unwrap();
     }
 }

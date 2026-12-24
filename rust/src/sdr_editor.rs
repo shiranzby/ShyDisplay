@@ -193,12 +193,21 @@ fn nearest_step_nits(raw: u32) -> u32 {
         .clamp(u64::from(MIN_NITS), u64::from(MAX_NITS)) as u32
 }
 
-pub(crate) unsafe fn show(
+fn same_editor_display(row_id: &str, candidate: &str) -> bool {
+    let display_id = row_id
+        .split_once(':')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("hdr"))
+        .map_or(row_id, |(_, rest)| rest);
+    sog::native::same_hdr_display(candidate, display_id)
+}
+
+pub(crate) unsafe fn show_for_display(
     owner: HWND,
     displays: &[DisplayInfo],
     cfg: &Config,
     palette: Palette,
     test: bool,
+    initial_device_id: Option<&str>,
 ) -> Result<HWND, String> {
     let locale = i18n::current();
     let mut rows = Vec::<(String, String)>::new();
@@ -259,6 +268,19 @@ pub(crate) unsafe fn show(
         )
     })?;
 
+    let initial_index = match initial_device_id {
+        Some(target) => rows
+            .iter()
+            .position(|(id, _)| same_editor_display(id, target))
+            .ok_or_else(|| {
+                t(
+                    "找不到指定的 HDR 显示器",
+                    "Could not find the specified HDR display.",
+                )
+                .to_string()
+            })?,
+        None => 0,
+    };
     register("SOGRustSdrEditor", Some(proc), HBRUSH::default())?;
     let state = Rc::new(Editor {
         owner,
@@ -274,7 +296,7 @@ pub(crate) unsafe fn show(
         control_brush: CreateSolidBrush(editor_ui::edit_bg(palette)),
         footer_brush: CreateSolidBrush(editor_ui::footer_bg(palette)),
         displays: rows,
-        selected: Cell::new(0),
+        selected: Cell::new(initial_index),
         request: Cell::new(None),
         update: RefCell::new(None),
         syncing: Cell::new(false),
@@ -572,7 +594,12 @@ unsafe fn children(hwnd: HWND, state: &Editor) -> Result<(), String> {
             .into());
         }
     }
-    SendMessageW(picker, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+    SendMessageW(
+        picker,
+        CB_SETCURSEL,
+        WPARAM(state.selected.get()),
+        LPARAM(0),
+    );
 
     let reading = add(READING, w!("STATIC"), "", STATIC_ELLIPSIS)?;
     SendMessageW(
@@ -1013,6 +1040,39 @@ pub(crate) unsafe fn still_connected(hwnd: HWND, displays: &[DisplayInfo]) -> bo
             .iter()
             .any(|display| selected_id.eq_ignore_ascii_case(&format!("hdr:{}", display.id)))
     })
+}
+
+pub(crate) unsafe fn select_display(hwnd: HWND, device_id: &str) -> bool {
+    let Some(state) = editor(hwnd) else {
+        return false;
+    };
+    if state.closing.get() || state.request.get().is_some() {
+        return false;
+    }
+    let Some(index) = state
+        .displays
+        .iter()
+        .position(|(id, _)| same_editor_display(id, device_id))
+    else {
+        return false;
+    };
+    if state.selected.get() == index {
+        return true;
+    }
+    state.selected.set(index);
+    SendMessageW(
+        control(hwnd, DISPLAY),
+        CB_SETCURSEL,
+        WPARAM(index),
+        LPARAM(0),
+    );
+    state.update.replace(None);
+    state.syncing.set(true);
+    set_text(control(hwnd, TARGET), "");
+    SendMessageW(control(hwnd, SLIDER), TBM_SETPOS, WPARAM(1), LPARAM(0));
+    state.syncing.set(false);
+    submit(hwnd, &state, Action::Refresh);
+    true
 }
 
 pub(crate) unsafe fn refresh(hwnd: HWND) {

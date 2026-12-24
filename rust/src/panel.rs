@@ -1101,8 +1101,8 @@ impl Panel {
             Row {
                 title: l("托盘浮层显示快捷控制", "Tray inline quick controls"),
                 desc: l(
-                    "在托盘面板直接展示 VCP 属性、SDR 白级与软件压暗快捷入口",
-                    "Show VCP, SDR white and Gamma dim shortcuts inside the tray popup",
+                    "在托盘面板直接展示高级属性、SDR、HDR 与极暗快捷入口",
+                    "Show Advanced, SDR, HDR and Ultra Dim shortcuts in the tray popup",
                 ),
                 group: 19,
                 kind: RowKind::Toggle(TRAY_INLINE_CONTROLS),
@@ -1217,7 +1217,7 @@ impl Panel {
                 ]),
             },
             Row {
-                title: l("关闭 HDR", "Disable HDR while dim"),
+                title: l("熄屏时临时关闭 HDR", "Disable HDR while dim"),
                 desc: l(
                     "恢复时还原熄屏前的 HDR 状态",
                     "Restores previous HDR state when waking",
