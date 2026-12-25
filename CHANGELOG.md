@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.1 · 2026-12-25
+
+专项修复 **Windows 10 Build 19045 迁移实机「内存资源不足（`0x80070008`）」/ 恢复死锁** 与 **云母/亚克力滚动区玻璃文字渗出残影**：
+
+- **Windows 10 多屏覆盖黑窗与 `0x80070008` 修复**：
+  - 将跨越负坐标多屏的巨型单窗 + `SetWindowRgn` 重构为按选定显示器逐屏创建的独立矩形黑窗（`overlays: Vec<HWND>`），同步更新 `desktop_mouse` 命中检测同时兼容矩形窗与自定义 Region。
+  - 修正 Win32 初始化时序为先 `SetLayeredWindowAttributes` 再 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，必要时借助 `DWMWA_CLOAK` 隐藏实例化后重试且不泄露黑帧；纯本地桌面遇驱动不支持时平滑降级放行黑窗，并在 `WTS_REMOTE_CONNECT` 与周期巡检 `remote_active()`（覆盖 RDP/RustDesk/ToDesk/UU）检测到远控接入时自动亮屏，远控已激活时严格 fail-closed。
+- **60 字节 `recovery.json` 回滚与 `recovery_failed` 死循环修复**：
+  - 修复 `Engine::dark` 在 `present(true, hide)` 失败、展示前取消或展示后扫描/校验失败时遗留早期空条目 `recovery.json (60 B)` 锁死全部亮度/熄屏通道的问题（完整保留既有二次硬件基线落盘失败恢复契约）。
+  - 新增 `toggle_should_restore` 统一 6 处用户入口，处于 `recovery_failed` 状态点击恢复/触发热键时一律派发 `Operation::Light` 重试恢复，彻底打破死循环，并补齐托盘双语提示一致性。
+  - 将启动 `hardware` 工作线程延后至进入 `GetMessageW` 消息循环之前，消除冷启动 5 秒启动恢复超时竞态。
+- **云母 / 亚克力透底模式滚动文字防残影**：
+  - 修复 `DrawThemeTextEx(DTT_COMPOSITED)` 在带 `OffsetViewportOrgEx` 的双缓冲 DIB 上绕过 `IntersectClipRect` 导致贴近视口底边/顶边的标题文字（如「空闲压暗」）渗出到状态栏分隔线下方并在滚动后滞留的问题：贴近或跨过裁剪框的玻璃文字改由零初始化 32 位 DIB + `GdiAlphaBlend(AC_SRC_ALPHA)` 按精确交集裁剪合成。
+- **质量验证**：
+  - 全部 **342 项** Rust 单测/集成测试（含早期日志回滚、`recovery_failed` 恢复分发及像素级玻璃文字防渗出回归单测）、`clippy --all-targets --all-features -- -D warnings` 与三套离线回放/传输/应用规则模拟全部通过。
+
 ## 1.2.0 · 2026-12-24
 
 聚焦 **托盘浮层高阶控制升级、一键 HDR 实时开关** 与 **内置屏 WMI / 熄屏唤醒稳定性加固**：

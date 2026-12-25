@@ -4,11 +4,11 @@
 
 **ShyDisplay（Shy 显示管家 / 多屏控制中心）** 使用 **Rust 与原生 Win32 / GDI+ / DWM** 编写：单文件 **~2.50 MB**、冷启动约 **114 ms**、静默常驻约 **2.2 MB** 私有内存。整合多屏独立/联动调光、HDR 自动 SDR 白级适配、DDC/CI VCP 缓存调参、定时/日照/应用自动化、局域网 UDP 与本机 CLI，并内建双轨一键熄屏与原值恢复保护。
 
-[下载 v1.2.0](https://github.com/shiranzby/ShyDisplay/releases/tag/v1.2.0) · [更新记录](CHANGELOG.md) · [代码架构](docs/ARCHITECTURE.md) · [显示管理设计](docs/DISPLAY_CONTROL_DESIGN.md) · [验证与性能口径](docs/VALIDATION.md)
+[下载 v1.2.1](https://github.com/shiranzby/ShyDisplay/releases/tag/v1.2.1) · [更新记录](CHANGELOG.md) · [代码架构](docs/ARCHITECTURE.md) · [显示管理设计](docs/DISPLAY_CONTROL_DESIGN.md) · [验证与性能口径](docs/VALIDATION.md)
 
 ---
 
-## 界面预览（v1.2.0 · WinUI 3 Fluent 2 浅色 / 深色）
+## 界面预览（v1.2.1 · WinUI 3 Fluent 2 浅色 / 深色）
 
 全面采用 **Windows 11 Fluent 2（贴近 WinUI 3）** 视觉规范，支持 **纯色 / 亚克力 / 云母 / 云母 Alt** 四种 DWM 窗口材质与浅色 / 深色 / 跟随系统三主题（自动跟随 Windows 系统主题色并内置对比度保护），侧栏按 **6 + 1** 清晰分组，并在设置页顶部与托盘浮层均提供深浅模式一键切换（支持简体中文 / English 免重启实时切换）。
 
@@ -77,7 +77,7 @@
 
 ### 1. 同机常驻资源实测对比
 
-| 对比维度 | Twinkle Tray `v1.17.2.0`（Electron） | ShyDisplay `v1.2.0`（Rust + Win32） | 差异 / 倍率 |
+| 对比维度 | Twinkle Tray `v1.17.2.0`（Electron） | ShyDisplay `v1.2.1`（Rust + Win32） | 差异 / 倍率 |
 | --- | ---: | ---: | --- |
 | **磁盘占用 / 文件数** | **297.00 MB**（304 文件，另含 AppData 6.73 MB） | **~2.50 MB**（单文件绿色 EXE，1 文件） | 体积小约 **122 倍** |
 | **常驻进程数** | **5 个**（主进程 + GPU + 网络 + 2 渲染/后台） | **1 个** | 少 **5 倍** |
@@ -115,35 +115,35 @@
 
 ## 下载与使用
 
-1. 前往 [GitHub Releases](https://github.com/shiranzby/ShyDisplay/releases/tag/v1.2.0) 下载 **`ShyDisplay-v1.2.0-windows-x64.exe`**（面向 Windows 10 / 11 x64）。
+1. 前往 [GitHub Releases](https://github.com/shiranzby/ShyDisplay/releases/tag/v1.2.1) 下载 **`ShyDisplay-v1.2.1-windows-x64.exe`**（面向 Windows 10 / 11 x64）。
 2. （推荐）使用同页发布的 `.sha256` / `SHA256SUMS.txt` 核验文件完整性：
    ```powershell
-   Get-FileHash .\ShyDisplay-v1.2.0-windows-x64.exe -Algorithm SHA256
+   Get-FileHash .\ShyDisplay-v1.2.1-windows-x64.exe -Algorithm SHA256
    ```
 3. 直接双击运行即可打开设置面板；左键托盘图标呼出快速亮度与预设浮层，右键托盘图标访问菜单与退出。
 4. 如需登录后静默常驻托盘，在「系统设置 → 启动与后台」开启 **开机静默启动**；也可命令行静默启动：
    ```powershell
-   .\ShyDisplay-v1.2.0-windows-x64.exe --silent
+   .\ShyDisplay-v1.2.1-windows-x64.exe --silent
    ```
 
 ### 常用命令行与远程控制
 
 ```powershell
 # 查看当前显示器与亮度列表（兼容 Twinkle Tray CLI）
-.\ShyDisplay-v1.2.0-windows-x64.exe --List
+.\ShyDisplay-v1.2.1-windows-x64.exe --List
 
 # 设置 2 号屏幕亮度为 35% / 相对调整 -10%
-.\ShyDisplay-v1.2.0-windows-x64.exe --MonitorNum=2 --Set=35
-.\ShyDisplay-v1.2.0-windows-x64.exe --MonitorNum=2 --Offset=-10
+.\ShyDisplay-v1.2.1-windows-x64.exe --MonitorNum=2 --Set=35
+.\ShyDisplay-v1.2.1-windows-x64.exe --MonitorNum=2 --Offset=-10
 
 # 立即触发当前时段亮度规则
-.\ShyDisplay-v1.2.0-windows-x64.exe --UseTime
+.\ShyDisplay-v1.2.1-windows-x64.exe --UseTime
 
 # 启动时临时启用 UDP 远程控制服务（默认 14715，或指定端口）
-.\ShyDisplay-v1.2.0-windows-x64.exe --UDP=14715
+.\ShyDisplay-v1.2.1-windows-x64.exe --UDP=14715
 
 # 使用独立配置目录运行（须为绝对路径）
-.\ShyDisplay-v1.2.0-windows-x64.exe --data-dir "C:\ShyDisplayProfile"
+.\ShyDisplay-v1.2.1-windows-x64.exe --data-dir "C:\ShyDisplayProfile"
 ```
 
 ### 数据目录与恢复记录
@@ -164,7 +164,7 @@
 开发环境需要 Windows 10/11、Rust 稳定版（`x86_64-pc-windows-msvc`）及 Visual Studio C++ Build Tools。
 
 ```powershell
-# 统一构建（依次执行 fmt、clippy -D warnings、339 项单测、release 编译并自动设置 Medium-IL）
+# 统一构建（依次执行 fmt、clippy -D warnings、342 项单测、release 编译并自动设置 Medium-IL）
 .\build.bat
 ```
 
@@ -191,7 +191,8 @@ python -X utf8 checks/verify_profile_simulation.py artifacts/sog.exe
 
 | 版本 | 里程碑摘要 |
 | --- | --- |
-| **`v1.2.0`** | 托盘四键快捷条（`高级属性 / SDR / HDR / 极暗`）与全开关 Accent 激活态、逐屏内联 VCP/输入源/HDR 子页与后台 VCP 静默预读、全局与逐屏一键实时 HDR 开关、内置屏 WMI 分步容错与自动重连、`GUID_SESSION_DISPLAY_STATUS` 亮屏唤醒刷新、繁忙态托盘缓存与滑块即时回弹，以及首次熄屏引导持久化修复。 |
+| **`v1.2.1`** | 修复 Windows 10 Build 19045 跨负坐标多屏黑窗 `SetWindowDisplayAffinity` `0x80070008`（改为逐屏独立矩形黑窗 + 分层先初始化 + 本地降级/远控强保护）、早期 60 B `recovery.json` 失败未回滚、`recovery_failed` 恢复死循环、冷启动恢复超时竞态，以及云母/亚克力透底模式滚动文字渗出残影。 |
+| `v1.2.0` | 托盘四键快捷条（`高级属性 / SDR / HDR / 极暗`）与全开关 Accent 激活态、逐屏内联 VCP/输入源/HDR 子页与后台 VCP 静默预读、全局与逐屏一键实时 HDR 开关、内置屏 WMI 分步容错与自动重连、`GUID_SESSION_DISPLAY_STATUS` 亮屏唤醒刷新、繁忙态托盘缓存与滑块即时回弹，以及首次熄屏引导持久化修复。 |
 | `v1.1.0` | 纯 Windows 11 Fluent 2 视觉体系与 **云母 / 亚克力 / 云母 Alt / 纯色** 原生 DWM 透底材质切换、6+1 侧栏架构与全量 11 个二级弹窗统一、HDR 默认自动 SDR 路由与 Win11 24H2 接口适配、托盘滚轮实时 Fluent 2 OSD、VCP 会话缓存（二次打开 0 ms）、首次熄屏安全引导、Win11 托盘上滑淡入动效、自适应任务栏浅深色托盘图标，以及默认 `Ctrl + Alt + S` / `Ctrl + Alt + D` 双击触发。 |
 | `v1.0.0` | 正式定名 **ShyDisplay** 的首个全功能正式版本：WinUI 3 风格左侧 `NavigationView` 与抗锯齿矢量图标体系（自动跟随系统主题色）、Quick Settings 风格零闪烁单缓冲托盘与内联快捷条、内置四档预设、自定义主亮度 VCP 码、HDR SDR 白级、自动化与前台应用规则、局域网 `--UDP`、Gamma 软件压暗、环境光调光（ALS/Yocto）、可选 SHA-256 校验静默自动更新、隐藏设置窗闲置自动释放与按需重建、中英双语、Twinkle Tray 导入与逐屏诊断。 |
 | `v0.4.0` | 逐屏选择、全局/桌面双轨键鼠单双击触发、黑屏手势亮屏及 HDR/WMI 恢复修复。 |
