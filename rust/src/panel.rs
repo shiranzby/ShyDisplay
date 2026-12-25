@@ -707,7 +707,7 @@ impl Panel {
     unsafe fn draw_label_glass(
         &self,
         dc: HDC,
-        mut area: RECT,
+        area: RECT,
         text: &str,
         f: HFONT,
         color: COLORREF,
@@ -723,18 +723,8 @@ impl Panel {
             self.glass_theme.set(htheme);
         }
         if !htheme.is_invalid() {
-            let old = SelectObject(dc, f);
             let utf16: Vec<u16> = text.encode_utf16().collect();
-            let opts = DTTOPTS {
-                dwSize: size_of::<DTTOPTS>() as u32,
-                dwFlags: DTT_COMPOSITED | DTT_TEXTCOLOR,
-                crText: color,
-                ..Default::default()
-            };
-            let ok =
-                DrawThemeTextEx(htheme, dc, 0, 0, &utf16, flags, &mut area, Some(&opts)).is_ok();
-            SelectObject(dc, old);
-            if ok {
+            if draw_theme_text_clipped(htheme, dc, area, &utf16, f, color, flags) {
                 return;
             }
         }
@@ -3189,6 +3179,121 @@ impl Panel {
             }
         }
     }
+}
+
+unsafe fn draw_theme_text_clipped(
+    htheme: HTHEME,
+    dc: HDC,
+    mut area: RECT,
+    utf16: &[u16],
+    f: HFONT,
+    color: COLORREF,
+    flags: DRAW_TEXT_FORMAT,
+) -> bool {
+    if utf16.is_empty() || area.right <= area.left || area.bottom <= area.top {
+        return true;
+    }
+    let opts = DTTOPTS {
+        dwSize: size_of::<DTTOPTS>() as u32,
+        dwFlags: DTT_COMPOSITED | DTT_TEXTCOLOR,
+        crText: color,
+        ..Default::default()
+    };
+    let mut clip = RECT::default();
+    let clip_kind = GetClipBox(dc, &mut clip);
+    if clip_kind == NULLREGION {
+        return true;
+    }
+    if clip_kind == SIMPLEREGION || clip_kind == COMPLEXREGION {
+        let mut clipped = RECT::default();
+        if !IntersectRect(&mut clipped, &area, &clip).as_bool() {
+            return true;
+        }
+        // UxTheme `DrawThemeTextEx(DTT_COMPOSITED)` can bypass GDI
+        // `IntersectClipRect` on buffered-paint DIBs with `OffsetViewportOrgEx`,
+        // bleeding scrolled labels into the header/footer outside the viewport.
+        // Only draw directly when strictly inside a simple clip box with margin.
+        let safe_inside = clip_kind == SIMPLEREGION
+            && area.left >= clip.left.saturating_add(2)
+            && area.top >= clip.top.saturating_add(2)
+            && area.right <= clip.right.saturating_sub(2)
+            && area.bottom <= clip.bottom.saturating_sub(2);
+        if !safe_inside {
+            let w = area.right - area.left;
+            let h = area.bottom - area.top;
+            let cw = clipped.right - clipped.left;
+            let ch = clipped.bottom - clipped.top;
+            let Some(byte_len) = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+            else {
+                return false;
+            };
+            let mem_dc = CreateCompatibleDC(dc);
+            if mem_dc.0.is_null() {
+                return false;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc);
+                return false;
+            };
+            if !bits.is_null() {
+                std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_len);
+            }
+            let old_bmp = SelectObject(mem_dc, bmp);
+            let old_font = SelectObject(mem_dc, f);
+            let mut local = rect(0, 0, w, h);
+            let drawn =
+                DrawThemeTextEx(htheme, mem_dc, 0, 0, utf16, flags, &mut local, Some(&opts))
+                    .is_ok();
+            let ok = if drawn {
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                GdiAlphaBlend(
+                    dc,
+                    clipped.left,
+                    clipped.top,
+                    cw,
+                    ch,
+                    mem_dc,
+                    clipped.left - area.left,
+                    clipped.top - area.top,
+                    cw,
+                    ch,
+                    blend,
+                )
+                .as_bool()
+            } else {
+                false
+            };
+            SelectObject(mem_dc, old_font);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            return ok;
+        }
+    }
+    let old = SelectObject(dc, f);
+    let ok = DrawThemeTextEx(htheme, dc, 0, 0, utf16, flags, &mut area, Some(&opts)).is_ok();
+    SelectObject(dc, old);
+    ok
 }
 
 unsafe fn data(hwnd: HWND) -> Option<&'static Panel> {
@@ -6011,6 +6116,101 @@ mod tests {
                 .0,
                 1
             );
+        }
+    }
+
+    #[test]
+    fn glass_theme_text_never_bleeds_past_clip_rect_with_viewport_offset() {
+        use super::*;
+        unsafe {
+            let w = 160i32;
+            let h = 80i32;
+            let clip_top = 12i32;
+            let clip_bottom = 42i32;
+            let screen_dc = GetDC(HWND::default());
+            let dc = CreateCompatibleDC(screen_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            assert!(!dc.0.is_null());
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let bytes = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
+            bytes.fill(0);
+            let old_bmp = SelectObject(dc, bmp);
+
+            let htheme = OpenThemeData(HWND::default(), w!("Window"));
+            let f = font(18, 600);
+            if !htheme.is_invalid() {
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, 0, clip_top, w, clip_bottom);
+                let _ = OffsetViewportOrgEx(dc, 0, clip_top, None);
+
+                let utf16: Vec<u16> = "空闲压暗".encode_utf16().collect();
+                // Straddle bottom clip edge (body y = 20..48 -> root y = 32..60, crossing 42).
+                assert!(draw_theme_text_clipped(
+                    htheme,
+                    dc,
+                    rect(8, 20, 140, 28),
+                    &utf16,
+                    f,
+                    theme::rgb(32, 32, 32),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                ));
+                // Straddle top clip edge (body y = -16..12 -> root y = -4..24, crossing 12).
+                assert!(draw_theme_text_clipped(
+                    htheme,
+                    dc,
+                    rect(8, -16, 140, 28),
+                    &utf16,
+                    f,
+                    theme::rgb(32, 32, 32),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                ));
+
+                let _ = RestoreDC(dc, saved);
+                let _ = CloseThemeData(htheme);
+
+                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize);
+                let mut inside_non_zero = 0usize;
+                let mut outside_non_zero = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = pixels[(y * w + x) as usize];
+                        if px != 0 {
+                            if (clip_top..clip_bottom).contains(&y) {
+                                inside_non_zero += 1;
+                            } else {
+                                outside_non_zero += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    inside_non_zero > 0,
+                    "clipped glass text should still render pixels inside viewport"
+                );
+                assert_eq!(
+                    outside_non_zero, 0,
+                    "clipped glass text must never bleed pixels outside clip rect"
+                );
+            }
+
+            let _ = DeleteObject(f);
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
         }
     }
 }

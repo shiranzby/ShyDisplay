@@ -72,7 +72,7 @@ use windows::{
     Win32::{
         Devices::Display::GUID_DEVINTERFACE_MONITOR,
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::{
             DataExchange::COPYDATASTRUCT, Power::*, Registry::*, RemoteDesktop::*,
             SystemInformation::*, Threading::*,
@@ -973,7 +973,8 @@ struct App {
     about: HWND,
     display_picker: HWND,
     display_scope: DisplayScope,
-    overlay: HWND,
+    overlays: Vec<HWND>,
+    overlay_capture_excluded: bool,
     displays: Vec<sog::native::DisplayInfo>,
     brightness_state: BrightnessState,
     pending_brightness: Option<PendingBrightness>,
@@ -1211,7 +1212,7 @@ fn pump_vcp_prefetch() {
             || s.property_activity.is_some()
             || s.vcp_prefetch_active.is_some()
             || s.pending_brightness.is_some()
-            || !s.overlay.0.is_null()
+            || !s.overlays.is_empty()
             || s.physical_request.is_some()
             || s.desired
         {
@@ -1507,7 +1508,7 @@ fn submit_property(
             || s.capture
             || s.phase != "light"
             || s.property_activity.is_some()
-            || !s.overlay.0.is_null()
+            || !s.overlays.is_empty()
             || !s.display_picker.0.is_null()
             || s.physical_request.is_some()
         {
@@ -4770,7 +4771,7 @@ unsafe fn refresh(force: bool) {
                 s.settings,
                 s.tray_popup,
                 s.draft.clone(),
-                s.desired,
+                toggle_should_restore(s.desired, s.phase),
                 s.phase != "light",
                 physical_request_available(s),
                 s.system_theme_pending.is_some(),
@@ -4840,7 +4841,7 @@ fn sync_desktop_mouse() {
         use crate::desktop_mouse::DesktopMouse;
         match DesktopMouse::start(owner, WM_DESKTOP_TOGGLE, bindings, token) {
             Ok(listener) => {
-                listener.set_dark(state(|s| !s.overlay.0.is_null()).unwrap_or(false));
+                listener.set_dark(state(|s| !s.overlays.is_empty()).unwrap_or(false));
                 state(|s| s.desktop_mouse = Some((bindings, listener)));
             }
             Err(error) => feedback(error),
@@ -5337,7 +5338,7 @@ unsafe fn show_settings() {
                 s.opts.dir.clone(),
                 s.message.clone(),
                 s.draft != s.saved && !s.saving,
-                s.phase == "dark",
+                toggle_should_restore(s.desired, s.phase),
                 s.update_checking || s.update_installing,
             )
         })
@@ -5398,7 +5399,10 @@ fn tray_contents_when_busy(
     cached: Option<&tray_popup::Contents>,
 ) -> tray_popup::Contents {
     let message = match phase {
-        "recovery_failed" => "上次恢复未完成，点击「模拟熄屏」重试恢复",
+        "recovery_failed" => t(
+            "上次恢复未完成，点击「模拟熄屏」重试恢复",
+            "Recovery incomplete. Click \"Dim\" to retry.",
+        ),
         "brightness" | "brightness_transition" => "正在同步亮度…",
         "dark" => "模拟熄屏中，恢复后可调节亮度",
         _ => "屏幕正在切换，恢复后可重新打开亮度面板",
@@ -5493,7 +5497,7 @@ unsafe fn open_tray_popup(contents: &tray_popup::Contents) {
                 hdr_supported,
                 hdr_enabled,
                 s.hdr_pending,
-                s.desired,
+                toggle_should_restore(s.desired, s.phase),
             )
         })
     })
@@ -5580,7 +5584,7 @@ unsafe fn request_hdr_toggle(target_ids: Option<Vec<String>>, enable: bool) {
             || s.exiting
             || s.hdr_pending
             || s.phase != "light"
-            || !s.overlay.0.is_null()
+            || !s.overlays.is_empty()
             || s.physical_request.is_some()
         {
             return None;
@@ -6655,52 +6659,137 @@ fn set_desktop_dark(dark: bool) {
         }
     });
 }
-unsafe fn configure_overlay_region(h: HWND, rectangles: &[[i32; 4]]) -> Result<(), String> {
-    let first = rectangles.first().ok_or("没有可覆盖的屏幕")?;
-    let bounds = rectangles.iter().fold(*first, |a, b| {
-        [
-            a[0].min(b[0]),
-            a[1].min(b[1]),
-            a[2].max(b[2]),
-            a[3].max(b[3]),
-        ]
-    });
-    let region = CreateRectRgn(0, 0, 0, 0);
-    if region.0.is_null() {
-        return Err("无法创建黑窗区域".into());
-    }
-    for area in rectangles {
-        let part = CreateRectRgn(
-            area[0] - bounds[0],
-            area[1] - bounds[1],
-            area[2] - bounds[0],
-            area[3] - bounds[1],
-        );
-        let success = !part.0.is_null() && CombineRgn(region, region, part, RGN_OR) != RGN_ERROR;
-        if !part.0.is_null() {
-            let _ = DeleteObject(part);
-        }
-        if !success {
-            let _ = DeleteObject(region);
-            return Err("无法合并黑窗区域".into());
+unsafe fn destroy_overlays(handles: &[HWND]) {
+    for &hwnd in handles {
+        if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
         }
     }
-    if SetWindowRgn(h, region, IsWindowVisible(h).as_bool()) == 0 {
-        let _ = DeleteObject(region);
-        return Err("无法设置黑窗区域".into());
-    }
-    // USER owns the region after SetWindowRgn succeeds.
-    SetWindowPos(
-        h,
-        HWND_TOPMOST,
-        bounds[0],
-        bounds[1],
-        bounds[2] - bounds[0],
-        bounds[3] - bounds[1],
-        SWP_NOACTIVATE,
-    )
-    .map_err(|e| e.to_string())
 }
+
+/// Create one per-monitor rectangular overlay window without a cross-monitor
+/// `SetWindowRgn` surface. Sets `SetLayeredWindowAttributes` before
+/// `SetWindowDisplayAffinity` to avoid Win10 19045 `ERROR_NOT_ENOUGH_MEMORY`
+/// (`0x80070008`) on uninitialized layered windows, and falls back gracefully
+/// on pure local desktops while remaining fail-closed during remote sessions.
+unsafe fn create_overlay_window(
+    area: [i32; 4],
+    alpha: u8,
+    test: bool,
+    remote: bool,
+) -> Result<(HWND, bool), String> {
+    let width = (area[2] - area[0]).max(1);
+    let height = (area[3] - area[1]).max(1);
+    let h = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        w!("SOGRustOverlay"),
+        w!("ShyDisplay 覆盖窗"),
+        WS_POPUP,
+        area[0],
+        area[1],
+        width,
+        height,
+        None,
+        None,
+        instance(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA) {
+        let _ = DestroyWindow(h);
+        return Err(format!("黑窗分层属性初始化失败：{e}"));
+    }
+    let mut capture_excluded = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).is_ok();
+    if !capture_excluded && !test {
+        // Some Windows 10 DWM/driver combinations only accept
+        // WDA_EXCLUDEFROMCAPTURE after the layered sprite has been realized.
+        // Cloak first so no black frame can ever leak to remote capture.
+        let cloak = BOOL(1);
+        let cloaked = DwmSetWindowAttribute(
+            h,
+            DWMWA_CLOAK,
+            (&cloak as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        )
+        .is_ok();
+        if cloaked {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            capture_excluded = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).is_ok();
+            if !capture_excluded {
+                let _ = ShowWindow(h, SW_HIDE);
+                let uncloak = BOOL(0);
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    DWMWA_CLOAK,
+                    (&uncloak as *const BOOL).cast(),
+                    size_of::<BOOL>() as u32,
+                );
+            }
+        }
+    }
+    if !capture_excluded && remote {
+        let _ = DestroyWindow(h);
+        return Err("远程桌面活动时黑窗无法从远程捕获中排除".into());
+    }
+    Ok((h, capture_excluded))
+}
+
+unsafe fn reveal_overlays(handles: &[HWND], test: bool) {
+    if test {
+        return;
+    }
+    let uncloak = BOOL(0);
+    for &hwnd in handles {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&uncloak as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+unsafe fn create_overlay_set(
+    rectangles: &[[i32; 4]],
+    alpha: u8,
+    test: bool,
+) -> Result<(Vec<HWND>, bool), String> {
+    if rectangles.is_empty() {
+        return Err("没有可覆盖的屏幕".into());
+    }
+    register(
+        "SOGRustOverlay",
+        Some(overlay_proc),
+        HBRUSH(GetStockObject(BLACK_BRUSH).0),
+    )?;
+    let remote = !test && sog::native::remote_active();
+    let mut created = Vec::with_capacity(rectangles.len());
+    let mut all_excluded = true;
+    for &area in rectangles {
+        match create_overlay_window(area, alpha, test, remote) {
+            Ok((hwnd, excluded)) => {
+                created.push(hwnd);
+                all_excluded &= excluded;
+            }
+            Err(error) => {
+                destroy_overlays(&created);
+                return Err(error);
+            }
+        }
+    }
+    Ok((created, all_excluded))
+}
+
 unsafe extern "system" fn overlay_proc(h: HWND, m: u32, wparam: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
@@ -6712,7 +6801,8 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, wparam: WPARAM, l: LPARA
 }
 unsafe fn overlay(show: bool, hidden: bool) -> Result<(), String> {
     let start = Instant::now();
-    let Some((h, owner, test)) = state(|s| (s.overlay, s.owner, s.opts.test)) else {
+    let Some((existing, owner, test)) = state(|s| (s.overlays.clone(), s.owner, s.opts.test))
+    else {
         return Ok(());
     };
     if show {
@@ -6740,13 +6830,16 @@ unsafe fn overlay(show: bool, hidden: bool) -> Result<(), String> {
         // Reload the cursor while the overlay still covers the panels. Always
         // remove the overlay even if cursor reload failed so the user is never
         // trapped behind an opaque black window.
-        if !h.0.is_null() {
-            let _ = DestroyWindow(h);
-            state(|s| s.overlay = HWND::default());
+        if !existing.is_empty() {
+            destroy_overlays(&existing);
+            state(|s| {
+                s.overlays.clear();
+                s.overlay_capture_excluded = true;
+            });
         }
         set_desktop_dark(false);
         let window_ms = start.elapsed().as_secs_f64() * 1000.0;
-        if !h.0.is_null() || restore_cursor {
+        if !existing.is_empty() || restore_cursor {
             record_presentation(
                 serde_json::json!({"dark":false,"hidden":false,"window_ms":window_ms,"cursor_ms":cursor_ms,"simulated":test}),
             );
@@ -6756,7 +6849,7 @@ unsafe fn overlay(show: bool, hidden: bool) -> Result<(), String> {
             None => Ok(()),
         };
     }
-    if !h.0.is_null() {
+    if !existing.is_empty() {
         return Ok(());
     }
     let rectangles = current_overlay_rectangles()?;
@@ -6764,40 +6857,13 @@ unsafe fn overlay(show: bool, hidden: bool) -> Result<(), String> {
     // usable when only part of the desktop is covered.
     let all_covered = state(|s| !has_uncovered_display(&s.displays, &rectangles)).unwrap_or(false);
     let hidden = hidden && all_covered;
-    register(
-        "SOGRustOverlay",
-        Some(overlay_proc),
-        HBRUSH(GetStockObject(BLACK_BRUSH).0),
-    )?;
-    let h = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-        w!("SOGRustOverlay"),
-        w!("ShyDisplay 覆盖窗"),
-        WS_POPUP,
-        GetSystemMetrics(SM_XVIRTUALSCREEN),
-        GetSystemMetrics(SM_YVIRTUALSCREEN),
-        GetSystemMetrics(SM_CXVIRTUALSCREEN),
-        GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        None,
-        None,
-        instance(),
-        None,
-    )
-    .map_err(|e| e.to_string())?;
-    if let Err(error) = configure_overlay_region(h, &rectangles) {
-        let _ = DestroyWindow(h);
-        return Err(error);
-    }
-    let created_ms = start.elapsed().as_secs_f64() * 1000.0;
-    if let Err(e) = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) {
-        let _ = DestroyWindow(h);
-        return Err(format!("黑窗无法从远程捕获中排除：{e}"));
-    }
     let fade = state(|s| s.saved.dim_order == DimOrder::Fade).unwrap_or(false) && animates();
     let alpha = if fade { 26 } else { 255 };
-    let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
+    let (created, all_excluded) = create_overlay_set(&rectangles, alpha, test)?;
+    let created_ms = start.elapsed().as_secs_f64() * 1000.0;
     state(|s| {
-        s.overlay = h;
+        s.overlays = created.clone();
+        s.overlay_capture_excluded = all_excluded;
         s.fade = alpha;
     });
     // The cursor and visible overlay are changed in this one UI dispatch,
@@ -6805,23 +6871,30 @@ unsafe fn overlay(show: bool, hidden: bool) -> Result<(), String> {
     if hidden {
         if !test {
             if let Err(error) = sog::native::set_cursor_hidden(true) {
-                let _ = DestroyWindow(h);
-                state(|s| s.overlay = HWND::default());
+                destroy_overlays(&created);
+                state(|s| {
+                    s.overlays.clear();
+                    s.overlay_capture_excluded = true;
+                });
                 return Err(error);
             }
         }
         state(|s| s.cursor_hidden = true);
     }
     let cursor_ms = start.elapsed().as_secs_f64() * 1000.0;
-    if !test {
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-    }
+    reveal_overlays(&created, test);
     set_desktop_dark(true);
+    if !all_excluded && !test {
+        feedback("黑窗已启用（当前系统或驱动不支持对截屏隐藏黑窗）");
+    }
     if fade && SetTimer(owner, TIMER_FADE, 20, None) == 0 {
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        state(|s| s.fade = 255);
+        for &hwnd in &created {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
     }
     record_presentation(
-        serde_json::json!({"dark":true,"hidden":hidden,"created_ms":created_ms,"cursor_ms":cursor_ms,"window_ms":start.elapsed().as_secs_f64()*1000.0,"simulated":test}),
+        serde_json::json!({"dark":true,"hidden":hidden,"capture_excluded":all_excluded,"windows":created.len(),"created_ms":created_ms,"cursor_ms":cursor_ms,"window_ms":start.elapsed().as_secs_f64()*1000.0,"simulated":test}),
     );
     Ok(())
 }
@@ -6931,14 +7004,19 @@ pub(crate) unsafe fn guide_dialog_finished(
     }
 }
 
+fn toggle_should_restore(desired: bool, phase: &str) -> bool {
+    desired || phase == "recovery_failed"
+}
+
 unsafe fn toggle() {
     if state(|s| !s.display_picker.0.is_null() || !s.guide_dialog.0.is_null()).unwrap_or(false) {
         return;
     }
-    let (desired, need_guide) = state(|s| {
+    let (should_light, need_guide) = state(|s| {
+        let should_light = toggle_should_restore(s.desired, s.phase);
         (
-            s.desired,
-            !s.desired
+            should_light,
+            !should_light
                 && !s.opts.test
                 && guide_needed(&s.draft, &s.saved, guide_dialog::GuideKind::Simulated),
         )
@@ -6949,7 +7027,7 @@ unsafe fn toggle() {
         return;
     }
     request(
-        if desired {
+        if should_light {
             Operation::Light
         } else {
             Operation::Dark
@@ -6970,7 +7048,7 @@ fn physical_request_available(s: &App) -> bool {
         )
         && s.display_picker.0.is_null()
         && s.guide_dialog.0.is_null()
-        && (s.phase == "recovery_failed" || s.overlay.0.is_null())
+        && (s.phase == "recovery_failed" || s.overlays.is_empty())
         && s.physical_request.is_none()
 }
 
@@ -11612,7 +11690,8 @@ unsafe fn menu(owner: HWND) {
         return;
     }
     cancel_capture();
-    let (cfg, dark) = state(|s| (s.saved.clone(), s.desired)).unwrap();
+    let (cfg, dark) =
+        state(|s| (s.saved.clone(), toggle_should_restore(s.desired, s.phase))).unwrap();
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
@@ -11819,7 +11898,7 @@ unsafe fn execute_automation_action(action: AutomationAction) {
             request(Operation::Dark, false);
         }
         AutomationAction::SimulatedLight
-            if state(|s| s.desired || s.phase == "recovery_failed").unwrap_or(false) =>
+            if state(|s| toggle_should_restore(s.desired, s.phase)).unwrap_or(false) =>
         {
             request(Operation::Light, false);
         }
@@ -12102,14 +12181,22 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                     sdr_editor::invalidate(sdr_editor);
                 }
             }
-            let overlay_handle = state(|s| s.overlay).unwrap_or_default();
-            if !overlay_handle.0.is_null() {
+            let overlay_handles = state(|s| s.overlays.clone()).unwrap_or_default();
+            if !overlay_handles.is_empty() {
+                let (alpha, test) =
+                    state(|s| (s.fade.max(26), s.opts.test)).unwrap_or((255, false));
                 match current_overlay_rectangles().and_then(|rects| {
-                    configure_overlay_region(overlay_handle, &rects)?;
+                    let (new_overlays, all_excluded) = create_overlay_set(&rects, alpha, test)?;
+                    reveal_overlays(&new_overlays, test);
+                    destroy_overlays(&overlay_handles);
+                    state(|s| {
+                        s.overlays = new_overlays;
+                        s.overlay_capture_excluded = all_excluded;
+                    });
                     if state(|s| s.cursor_hidden && has_uncovered_display(&s.displays, &rects))
                         .unwrap_or(false)
                     {
-                        if !state(|s| s.opts.test).unwrap_or(true) {
+                        if !test {
                             sog::native::set_cursor_hidden(false)?;
                         }
                         state(|s| s.cursor_hidden = false);
@@ -12155,6 +12242,13 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                     s.profile_reconcile = true;
                     s.automation_resume_at = s.automation_resume_at.max(GetTickCount64() + 1200);
                 });
+                if event == WTS_REMOTE_CONNECT
+                    && state(|s| !s.overlays.is_empty() && !s.overlay_capture_excluded)
+                        .unwrap_or(false)
+                {
+                    feedback("检测到远程桌面连接，已自动亮屏以避免黑窗遮挡远控画面");
+                    request(Operation::Light, false);
+                }
             }
             LRESULT(0)
         }
@@ -12430,6 +12524,18 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                     release_idle_settings_panel();
                 }
                 TIMER_CLOCK => {
+                    if state(|s| {
+                        !s.opts.test
+                            && !s.overlays.is_empty()
+                            && !s.overlay_capture_excluded
+                            && s.desired
+                    })
+                    .unwrap_or(false)
+                        && sog::native::remote_active()
+                    {
+                        feedback("检测到远程桌面连接，已自动亮屏以避免黑窗遮挡远控画面");
+                        request(Operation::Light, false);
+                    }
                     try_apply_pending_update();
                     sync_foreground_profile();
                     let clock = local_minute();
@@ -12508,13 +12614,15 @@ unsafe extern "system" fn controller(h: HWND, m: u32, wparam: WPARAM, l: LPARAM)
                     }
                 }
                 TIMER_FADE => {
-                    if let Some((overlay, alpha)) = state(|s| {
+                    if let Some((overlays, alpha)) = state(|s| {
                         s.fade = s.fade.saturating_add(26);
-                        (s.overlay, s.fade)
+                        (s.overlays.clone(), s.fade)
                     }) {
-                        if !overlay.0.is_null() {
-                            let _ =
-                                SetLayeredWindowAttributes(overlay, COLORREF(0), alpha, LWA_ALPHA);
+                        for hwnd in overlays {
+                            if !hwnd.0.is_null() {
+                                let _ =
+                                    SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                            }
                         }
                         if alpha == 255 {
                             let _ = KillTimer(h, TIMER_FADE);
@@ -12984,7 +13092,8 @@ pub fn run() -> Result<(), String> {
                 display_action_hotkey_save: None,
                 display_picker: HWND::default(),
                 display_scope: DisplayScope::default(),
-                overlay: HWND::default(),
+                overlays: Vec::new(),
+                overlay_capture_excluded: true,
                 displays: sog::native::displays().unwrap_or_default(),
                 brightness_state,
                 pending_brightness: None,
@@ -13069,37 +13178,6 @@ pub fn run() -> Result<(), String> {
                 ambient_pending: false,
             })
         });
-        let hardware = thread::spawn(move || {
-            if worker_opts.test {
-                let backend = Sim::new(&worker_opts.dir);
-                worker(
-                    backend,
-                    work_rx,
-                    worker_reports,
-                    address,
-                    worker_opts,
-                    worker_gen,
-                );
-            } else {
-                let native = worker_opts
-                    .restrict_id
-                    .as_ref()
-                    .map(|id| {
-                        Native::restricted_to(vec![id.clone()])
-                            .expect("validated device restriction")
-                    })
-                    .unwrap_or_else(|| Native::new(false))
-                    .with_generation(Arc::clone(&worker_gen));
-                worker(
-                    native,
-                    work_rx,
-                    worker_reports,
-                    address,
-                    worker_opts,
-                    worker_gen,
-                );
-            }
-        });
         let saver =
             thread::spawn(move || save_loop(save_rx, reports_tx, address, saver_opts, auto));
         if !tray(NIM_ADD, owner, false) {
@@ -13133,6 +13211,40 @@ pub fn run() -> Result<(), String> {
         if (cfg.auto_check_updates || cfg.auto_install_updates) && !opts.isolated && !opts.test {
             start_update_check(false);
         }
+        // Spawn the hardware worker right before entering GetMessageW so any
+        // startup recovery `Report::Presentation` is pumped immediately instead
+        // of timing out behind slow Shell/UI initialization.
+        let hardware = thread::spawn(move || {
+            if worker_opts.test {
+                let backend = Sim::new(&worker_opts.dir);
+                worker(
+                    backend,
+                    work_rx,
+                    worker_reports,
+                    address,
+                    worker_opts,
+                    worker_gen,
+                );
+            } else {
+                let native = worker_opts
+                    .restrict_id
+                    .as_ref()
+                    .map(|id| {
+                        Native::restricted_to(vec![id.clone()])
+                            .expect("validated device restriction")
+                    })
+                    .unwrap_or_else(|| Native::new(false))
+                    .with_generation(Arc::clone(&worker_gen));
+                worker(
+                    native,
+                    work_rx,
+                    worker_reports,
+                    address,
+                    worker_opts,
+                    worker_gen,
+                );
+            }
+        });
         publish();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -14215,5 +14327,13 @@ mod profile_tests {
         assert!(!should_refresh_on_display_power_status(Some(0), 2));
         assert!(should_refresh_on_display_power_status(Some(0), 1));
         assert!(should_refresh_on_display_power_status(Some(2), 1));
+    }
+
+    #[test]
+    fn toggle_in_recovery_failed_dispatches_restore_instead_of_dark() {
+        assert!(!toggle_should_restore(false, "light"));
+        assert!(toggle_should_restore(true, "dark"));
+        assert!(toggle_should_restore(false, "recovery_failed"));
+        assert!(toggle_should_restore(true, "recovery_failed"));
     }
 }

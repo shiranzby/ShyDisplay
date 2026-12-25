@@ -797,6 +797,26 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
     pub fn has_pending_recovery(&self) -> bool {
         self.journal.is_some()
     }
+    fn clear_early_journal(&mut self) {
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.entries.is_empty())
+            && self.store.clear().is_ok()
+        {
+            self.journal = None;
+        }
+    }
+    fn rollback_early_presentation(&mut self, hide: bool) {
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.entries.is_empty())
+            && self.backend.present(false, hide).is_ok()
+        {
+            self.clear_early_journal();
+        }
+    }
     pub fn dark(
         &mut self,
         cfg: &Config,
@@ -833,21 +853,38 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
             entries: Vec::new(),
             cursor_hidden: hide,
         };
-        if cfg.dim_order != DimOrder::DimFirst {
+        let early_committed = cfg.dim_order != DimOrder::DimFirst;
+        if early_committed {
             // Preserve the original tool's immediate visual response. Commit
             // the cursor recovery first; monitor discovery is still read-only.
             self.store.save(&journal)?;
             self.journal = Some(journal.clone());
         }
         if !current() {
+            if early_committed {
+                self.clear_early_journal();
+            }
             out.superseded = true;
             out.prepare_ms = milliseconds(total.elapsed());
             out.total_ms = out.prepare_ms;
             return Ok(out);
         }
-        if cfg.dim_order != DimOrder::DimFirst {
-            self.backend.present(true, hide)?;
-            out.presentation_ms = Some(total.elapsed().as_secs_f64() * 1000.0);
+        let mut presented = false;
+        if early_committed {
+            match self.backend.present(true, hide) {
+                Ok(()) => {
+                    presented = true;
+                    out.presentation_ms = Some(total.elapsed().as_secs_f64() * 1000.0);
+                }
+                Err(error) => {
+                    // Presentation failed before any overlay remained visible,
+                    // cursor stayed hidden, or hardware channel changed. Roll
+                    // back the empty early journal so the app does not lock in
+                    // recovery_failed.
+                    self.clear_early_journal();
+                    return Err(error);
+                }
+            }
         }
         if !current() {
             out.superseded = true;
@@ -856,10 +893,18 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
             return Ok(out);
         }
         self.backend.configure_brightness(cfg);
-        let inventory = self.backend.scan_selected(
+        let inventory = match self.backend.scan_selected(
             ScanRequest::from_config(cfg),
             cfg.selected_displays.as_deref(),
-        )?;
+        ) {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                if presented && current() {
+                    self.rollback_early_presentation(hide);
+                }
+                return Err(error);
+            }
+        };
         out.warnings = inventory.warnings;
         journal.entries = inventory
             .devices
@@ -871,7 +916,12 @@ impl<B: Backend, J: JournalStore> Engine<B, J> {
             })
             .collect();
         journal.update_version();
-        journal.validate()?;
+        if let Err(error) = journal.validate() {
+            if presented && current() {
+                self.rollback_early_presentation(hide);
+            }
+            return Err(error);
+        }
         if !current() {
             out.superseded = true;
             out.prepare_ms = milliseconds(total.elapsed());
@@ -2247,5 +2297,105 @@ mod tests {
             .find(|entry| entry.id == "ddc:oled" && entry.kind == Kind::External)
             .expect("post-HDR-off DDC baseline must be saved in recovery journal");
         assert_eq!(ddc_entry.value, 65);
+    }
+
+    #[test]
+    fn dark_rolls_back_early_journal_when_presentation_or_scan_fails() {
+        struct EarlyFailBackend {
+            fail_present_dark: bool,
+            fail_scan: bool,
+            fail_present_light: bool,
+            presentations: Vec<(bool, bool)>,
+        }
+        impl Backend for EarlyFailBackend {
+            fn scan(&mut self) -> Result<Inventory, String> {
+                if self.fail_scan {
+                    return Err("扫描失败".into());
+                }
+                Ok(Inventory::default())
+            }
+            fn read(&mut self, _: &str, _: Kind) -> Result<u32, String> {
+                Ok(50)
+            }
+            fn write(&mut self, _: &str, _: Kind, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn cursor(&mut self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn present(&mut self, dark: bool, hidden: bool) -> Result<(), String> {
+                self.presentations.push((dark, hidden));
+                if dark && self.fail_present_dark {
+                    return Err("黑窗创建失败 (0x80070008)".into());
+                }
+                if !dark && self.fail_present_light {
+                    return Err("光标恢复失败".into());
+                }
+                Ok(())
+            }
+            fn remote_active(&self) -> bool {
+                false
+            }
+        }
+
+        // Case 1: present(true, hide) fails (e.g. Win10 WDA 0x80070008) ->
+        // early 60-byte cursor journal must be cleared immediately.
+        let store = Rc::new(MemoryStore::default());
+        let mut engine = Engine::new(
+            EarlyFailBackend {
+                fail_present_dark: true,
+                fail_scan: false,
+                fail_present_light: false,
+                presentations: Vec::new(),
+            },
+            store.clone(),
+        )
+        .unwrap();
+        let cfg = Config {
+            dim_order: DimOrder::BlackFirst,
+            cursor_mode: CursorMode::Hide,
+            ..Config::default()
+        };
+        assert!(engine.dark(&cfg, || true).is_err());
+        assert!(!engine.has_pending_recovery());
+        assert!(store.saved.borrow().is_none());
+
+        // Case 2: scan fails after present(true, hide) -> rolls back with
+        // present(false, hide) and clears journal when rollback succeeds.
+        let store = Rc::new(MemoryStore::default());
+        let mut engine = Engine::new(
+            EarlyFailBackend {
+                fail_present_dark: false,
+                fail_scan: true,
+                fail_present_light: false,
+                presentations: Vec::new(),
+            },
+            store.clone(),
+        )
+        .unwrap();
+        assert!(engine.dark(&cfg, || true).is_err());
+        assert_eq!(
+            engine.backend.presentations,
+            vec![(true, true), (false, true)]
+        );
+        assert!(!engine.has_pending_recovery());
+        assert!(store.saved.borrow().is_none());
+
+        // Case 3: scan fails AND rollback present(false, hide) fails ->
+        // retain journal so user can retry recovery.
+        let store = Rc::new(MemoryStore::default());
+        let mut engine = Engine::new(
+            EarlyFailBackend {
+                fail_present_dark: false,
+                fail_scan: true,
+                fail_present_light: true,
+                presentations: Vec::new(),
+            },
+            store.clone(),
+        )
+        .unwrap();
+        assert!(engine.dark(&cfg, || true).is_err());
+        assert!(engine.has_pending_recovery());
+        assert!(store.saved.borrow().is_some());
     }
 }

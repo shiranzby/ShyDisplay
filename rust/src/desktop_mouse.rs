@@ -17,7 +17,7 @@ use windows::{
         Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             CreateRectRgn, DeleteObject, GetWindowRgn, MonitorFromPoint, PtInRegion,
-            ScreenToClient, COMPLEXREGION, MONITOR_DEFAULTTONULL, SIMPLEREGION,
+            ScreenToClient, COMPLEXREGION, MONITOR_DEFAULTTONULL, NULLREGION, SIMPLEREGION,
         },
         System::{
             Com::{
@@ -381,13 +381,19 @@ fn overlay_hit(point: Position) -> Option<Hit> {
             return BOOL(1);
         }
         let kind = GetWindowRgn(hwnd, region);
-        let inside = matches!(kind, SIMPLEREGION | COMPLEXREGION)
-            && PtInRegion(
+        let inside = match kind {
+            SIMPLEREGION | COMPLEXREGION => PtInRegion(
                 region,
                 search.point.x - bounds.left,
                 search.point.y - bounds.top,
             )
-            .as_bool();
+            .as_bool(),
+            NULLREGION => false,
+            // Per-monitor rectangular overlay windows do not install a custom
+            // HRGN, so GetWindowRgn returns ERROR (0) while the full window
+            // bounds (already checked above) are active.
+            _ => true,
+        };
         let _ = DeleteObject(region);
         if inside {
             let monitor = MonitorFromPoint(search.point.into(), MONITOR_DEFAULTTONULL);
@@ -748,8 +754,8 @@ fn keyboard_foreground_matches(foreground: usize) -> bool {
     }
 }
 impl DesktopMouse {
-    /// Call after changing the visible overlay, and once after listener setup.
-    /// Every overlay needs an explicit window region, including all-screen mode.
+    /// Call after changing visible overlays, and once after listener setup.
+    /// Supports both per-monitor rectangular overlays and custom window regions.
     pub fn set_dark(&self, dark: bool) {
         set_presentation(&self.presentation, dark);
     }
